@@ -4,6 +4,7 @@
 #include "Taskflow/JSONUtils.h"
 #include "Taskflow/NativeTransforms.h"
 #include "Taskflow/ProgramBeamSearch.h"
+#include "Taskflow/ProgramRegionSearch.h"
 #include "Taskflow/ProgramInvocationEvaluation.h"
 #include "Taskflow/ProgramMechanismCost.h"
 #include "Taskflow/ProgramPartition.h"
@@ -823,6 +824,10 @@ bool orbit::taskflow::runProgramAllSearch(
       } else if (key == "seconds") {
         if (!entry.second.getAsNumber())
           return fail(error, "seconds must be numeric");
+      } else if (key == "region") {
+        ProgramRegionSearchOptions parsed;
+        if (!parseProgramRegionSearchOptions(entry.second, parsed, error))
+          return false;
       } else if (key == "dimensions") {
         if (!entry.second.getAsArray())
           return fail(error, "dimensions must be an array");
@@ -1175,7 +1180,7 @@ bool orbit::taskflow::runProgramAllSearch(
     std::set<size_t> reads;
     if (task == facts.tasks.size()) {
       for (size_t st = 0; st < facts.storages.size(); ++st)
-        if (facts.storages[st].role == "output")
+        if (isOutputStorageRole(facts.storages[st].role))
           reads.insert(st);
     } else
       for (auto &a : facts.tasks[task].accesses)
@@ -2294,6 +2299,14 @@ bool orbit::taskflow::runProgramAllSearch(
   auto automatic = root->getObject("native_auto_candidates");
   bool beam =
       automatic && automatic->getString("algorithm") == "orbit-public-beam";
+  bool region =
+      automatic && automatic->getString("algorithm") == "orbit-region-memo";
+  ProgramRegionSearchOptions regionOptions;
+  regionOptions.maxRounds = options.maxRounds;
+  if (region && search && search->get("region") &&
+      !parseProgramRegionSearchOptions(*search->get("region"), regionOptions,
+                                      error))
+    return false;
   ProgramSearchResult solved;
   if (budget.wallSeconds <= 0) {
     // A valid user quota may be consumed by discovery before the solver is
@@ -2305,7 +2318,8 @@ bool orbit::taskflow::runProgramAllSearch(
                                  .count();
     solved.report = j::Object{
         {"algorithm",
-         beam ? "orbit-public-beam" : "joint-cp-sat-branch-and-check"},
+         region ? "orbit-region-memo"
+                : beam ? "orbit-public-beam" : "joint-cp-sat-branch-and-check"},
         {"status", "UNKNOWN"},
         {"reason", "Shared wall quota exhausted during domain discovery"},
         {"has_best", false},
@@ -2327,9 +2341,13 @@ bool orbit::taskflow::runProgramAllSearch(
         {"returned_after_deadline", true},
         {"deadline_overrun_ms", -budget.wallSeconds * 1000.}};
   } else {
-    solved = beam ? searchProgramSpaceBeam(space, evaluate, budget,
-                                           options.beamWidth, options.maxRounds)
-                  : searchProgramSpace(space, evaluate, budget);
+    if (region)
+      solved = searchProgramSpaceRegions(space, evaluate, budget, regionOptions);
+    else if (beam)
+      solved = searchProgramSpaceBeam(space, evaluate, budget,
+                                      options.beamWidth, options.maxRounds);
+    else
+      solved = searchProgramSpace(space, evaluate, budget);
   }
   if (evidenceError)
     return fail(error, "candidate evidence could not be persisted: " + error);
@@ -2390,7 +2408,7 @@ bool orbit::taskflow::runProgramAllSearch(
     }
   }
   r["scope"] =
-      "All supplied public dimensions composed by one branch-and-check master; "
+      "All supplied public dimensions composed by the selected search adapter; "
       "source/target capabilities and finite-domain truncation explicit. No "
       "global hardware optimality claim.";
   if (!generationComplete) {

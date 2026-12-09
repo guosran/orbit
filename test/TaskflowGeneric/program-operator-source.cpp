@@ -1,4 +1,5 @@
 #include "Taskflow/JSONUtils.h"
+#include "Taskflow/ProgramDataLayoutSearch.h"
 #include "Taskflow/ProgramOperatorMapping.h"
 #include "Taskflow/ProgramOperatorSource.h"
 #include "llvm/Support/raw_ostream.h"
@@ -380,6 +381,123 @@ int main() {
               evaluateProgramOperatorMappingDomain(*packedDomain, {0}).feasible,
           "packed projection and complete physical graph share exact "
           "allocation accounting"))
+    return 1;
+  // A physical layout changes representation, never source shape or version.
+  auto typedMapping = packedMapping;
+  auto &typedVariant = typedMapping.variants[0];
+  typedVariant.residentAllocations.clear();
+  auto &typedInput = typedVariant.packedInputs[0];
+  typedInput.fragments.resize(1);
+  auto &typedFragment = typedInput.fragments[0];
+  typedFragment.sourceOffsets = {0};
+  typedFragment.sourceExtents = {4};
+  typedFragment.physicalShape = {2, 2};
+  typedFragment.physicalOffsets = {0, 0};
+  typedFragment.strides = {2, 1};
+  typedFragment.bytes = 16;
+  PhysicalLayout typedLayout;
+  if (!require(PhysicalLayout::createFactored({4}, {{2, 2}}, {1, 0},
+                                               typedLayout, error),
+               "typed split layout constructs"))
+    return 1;
+  typedFragment.physicalLayout = typedLayout;
+  typedVariant.residentAllocations[typedFragment.allocationId] = {"abi", 16};
+  ProgramGraph typedGraph;
+  if (!require(materializeProgramOperatorGraph(source, packedSelection,
+                  packedTarget, "abi", typedGraph, error) &&
+               scheduleProgramOperatorGraph(typedGraph, typedMapping, error) &&
+               checkProgramGraph(typedGraph, error),
+               "typed packing participates in physical graph checking"))
+    return 1;
+  int64_t typedBytes = 0;
+  for (const auto &allocation : typedGraph.allocations)
+    typedBytes += allocation.bytes;
+  if (!require(typedGraph.allocations.size() == 2 && typedBytes == 32,
+               "typed packing uses exact physical bytes, without old BO"))
+    return 1;
+  // Exercise the production search adapter with actual materialization and
+  // the complete source-bound graph evaluator, not a per-layout cost table.
+  PhysicalLayout denseInput;
+  if (!PhysicalLayout::rowMajor({4}, denseInput, error))
+    return 1;
+  DataLayoutChoice denseChoice;
+  denseChoice.id = "dense";
+  denseChoice.layout = denseInput;
+  denseChoice.consumerSupported = true;
+  denseChoice.consumerContractId = "fixture-registered-dense";
+  auto typedChoice = denseChoice;
+  typedChoice.id = "typed";
+  typedChoice.layout = typedLayout;
+  typedChoice.consumerContractId = "fixture-registered-typed";
+  DataLayoutChoiceGroup layoutGroup;
+  layoutGroup.id = "fixture-input-layout";
+  layoutGroup.sourceVersionKey = source->sourceId + ":x:initial";
+  layoutGroup.immutableSource = true;
+  layoutGroup.choices = {denseChoice, typedChoice};
+  size_t checkedLayoutGraphs = 0;
+  auto layoutSearch = searchProgramDataLayouts({layoutGroup},
+      [&](const DataLayoutAssignment &assignment) {
+        ProgramSearchEvaluation rejected;
+        if (assignment.sourceVersionKeys !=
+            std::vector<std::string>{source->sourceId + ":x:initial"}) {
+          rejected.message = "source version differs from registered input";
+          return rejected;
+        }
+        ProgramOperatorMappingCandidate candidate;
+        candidate.selection = packedSelection;
+        candidate.mapping = typedMapping;
+        if (assignment.choiceIndices[0] == 0) {
+          candidate.mapping.variants[0].packedInputs.clear();
+          candidate.mapping.variants[0].residentAllocations.clear();
+        }
+        ProgramGraph fullGraph;
+        auto result = evaluateProgramOperatorMappingCandidate(
+            source, candidate, packedTarget, "abi", fullGraph);
+        if (result.feasible && checkProgramGraph(fullGraph, error))
+          ++checkedLayoutGraphs;
+        else
+          result.feasible = false;
+        return result;
+      });
+  const size_t expectedLayoutGraphs =
+      layoutSearch.search.status == ConstraintSearchStatus::Unavailable ? 1 : 2;
+  if (!require(checkedLayoutGraphs == expectedLayoutGraphs &&
+               layoutSearch.rankedIncumbent && layoutSearch.validationError.empty(),
+               "layout search calls full source-bound materialization and graph evaluator"))
+    return 1;
+  auto serializedTyped = serializeProgramOperatorMapping(typedMapping);
+  auto *layoutJSON = serializedTyped.getAsObject()->getArray("variants")
+      ->front().getAsObject()->getArray("packed_inputs")->front()
+      .getAsObject()->getArray("fragments")->front().getAsObject()
+      ->getObject("physical_layout");
+  if (!require(layoutJSON && layoutJSON->getArray("axis_factors") &&
+               layoutJSON->getString("kind") == "split-permutation",
+               "typed layout is included in replay/identity serialization"))
+    return 1;
+  auto rejectTyped = [&](ProgramOperatorMapping changed) {
+    ProgramGraph g;
+    return materializeProgramOperatorGraph(source, packedSelection,
+               packedTarget, "abi", g, error) &&
+           !scheduleProgramOperatorGraph(g, changed, error);
+  };
+  auto wrongTyped = typedMapping;
+  wrongTyped.variants[0].packedInputs[0].fragments[0].physicalOffsets = {0, 1};
+  if (!require(rejectTyped(wrongTyped), "dense typed layout rejects offset padding"))
+    return 1;
+  wrongTyped = typedMapping;
+  wrongTyped.variants[0].packedInputs[0].fragments[0].physicalShape = {1, 4};
+  if (!require(rejectTyped(wrongTyped), "typed layout rejects different physical shape"))
+    return 1;
+  wrongTyped = typedMapping;
+  PhysicalLayout wrongSource;
+  if (!PhysicalLayout::createFactored({2, 2}, {{2}, {2}}, {1, 0}, wrongSource, error))
+    return 1;
+  wrongTyped.variants[0].packedInputs[0].fragments[0].physicalLayout = wrongSource;
+  if (!require(rejectTyped(wrongTyped), "equal byte count cannot hide logical shape mismatch"))
+    return 1;
+  wrongTyped = typedMapping;
+  wrongTyped.variants[0].packedInputs[0].fragments[0].physicalLayout.reset();
+  if (!require(rejectTyped(wrongTyped), "nonlegacy rank requires explicit typed layout"))
     return 1;
   auto badPacking = packedMapping;
   badPacking.variants[0].packedInputs[0].fragments[1].sourceOffsets = {1};

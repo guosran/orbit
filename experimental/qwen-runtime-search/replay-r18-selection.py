@@ -26,20 +26,32 @@ def module(path,name):
     spec=importlib.util.spec_from_file_location(name,path);result=importlib.util.module_from_spec(spec);spec.loader.exec_module(result);return result
 
 
+physical_layout = module(Path(__file__).with_name('physical_layout.py'), 'orbit_physical_layout')
+
+
 def verify_packing(source,impl,mapping):
     expected=impl.get('storage',{}).get('prepared_weight_copies',[])
     if not expected:
         require(not mapping.get('packed_inputs'),'unexpected physical source packing')
         return
     keys=('allocation_id','memory','dtype','bytes','source_offsets','source_extents','physical_shape','physical_offsets','strides')
-    want={row['allocation_id']:(row['source_value'],{key:row[key] for key in keys}) for row in expected}
+    def contract(row):
+        physical_layout.validate_typed_fragment(row)
+        value={key:row[key] for key in keys}
+        if 'physical_layout' in row:
+            value['physical_layout']=physical_layout.PhysicalLayout(row['source_extents'],row['physical_layout']).descriptor()
+        return value
+    want={}
+    for row in expected:
+        require(row['allocation_id'] not in want,'duplicate registered packed physical allocation')
+        want[row['allocation_id']]=(row['source_value'],contract(row))
     actual={}
     for packed in mapping.get('packed_inputs',[]):
         index=packed['source_value'];require(type(index)==int and 0<=index<len(source['values']),'invalid packing source value index')
         value=source['values'][index]['id']
         for fragment in packed['fragments']:
             key=fragment['allocation_id'];require(key not in actual,'duplicate packed physical allocation')
-            actual[key]=(value,{field:fragment[field] for field in keys})
+            actual[key]=(value,contract(fragment))
     require(actual==want,'selected physical packing differs from actual source-bit preparation')
 
 

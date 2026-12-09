@@ -3,6 +3,7 @@
 #include "Taskflow/ProgramMapping.h"
 #include "mlir/IR/BuiltinOps.h"
 namespace orbit::taskflow {
+struct ProgramGraphAIRSelection;
 // Independently compare a source-backed graph's direct AIR realization with
 // final generic AIE. Attributes locate allocations; actual SSA, addresses,
 // arithmetic, physical owners, DMA routes and locks must corroborate them.
@@ -10,6 +11,7 @@ namespace orbit::taskflow {
 // analytical configuration setup costs.
 bool checkProgramGraphAIE(const ProgramGraph &, mlir::ModuleOp expectedAIR,
                           mlir::ModuleOp actualAIE, llvm::json::Value &receipt,
-                          std::string &error);
+                          std::string &error,
+                          const ProgramGraphAIRSelection *selection = nullptr);
 } // namespace orbit::taskflow
 #endif

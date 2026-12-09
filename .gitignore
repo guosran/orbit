@@ -4,6 +4,9 @@
 /build-amoeba
 /build-air
 __pycache__/
+*.pyc
+.venv/
+.tools/
 
 # intermediate output
 **/Output/
@@ -33,3 +36,18 @@ lit.cfg
 # Local AIR/XRT tool output (preserve on disk, omit from source commits).
 /air_project
 /params.txt
+
+# Local presentation build environments; retain source and rendered evidence.
+/docs/presentations/**/.venv/
+/docs/presentations/**/.tools/
+
+# Full local lossless campaign archive; compact reports and index digest are versioned.
+/artifacts/ffn-zero-joint-20261202/
+/artifacts/ffn-checked-positive-20261202/
+/artifacts/qwen-full-joint-fixed-abi-20261202/
+/artifacts/qwen-direct-high-qualification-20261202/
+/artifacts/qwen-integer-full-qualification-20261202/
+/artifacts/*-v1/
+/artifacts/*.log
+/experimental/artifacts/
+/docs/evidence/ffn-full-trace-*/

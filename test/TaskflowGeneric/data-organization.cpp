@@ -1,4 +1,5 @@
 #include "Taskflow/GenericAnalysis.h"
+#include "Taskflow/ProgramDataRetention.h"
 #include "Taskflow/NativeTransforms.h"
 #include "Taskflow/ProgramMapping.h"
 #include "TaskflowDialect/TaskflowDialect.h"
@@ -130,6 +131,62 @@ int main() {
       retained.copies[shared].lastUsers.size() != 1 ||
       retained.allocations.size() + 1 != local.allocations.size())
     return 1;
+  ++checks;
+  // Cross-operator reuse is a data-copy choice; task arithmetic stays intact.
+  const size_t reusedStorage = retained.allocations[retained.copies[shared].allocation].storage;
+  auto selectiveChoice = choice;
+  selectiveChoice.policy = ProgramDataPolicy::PhaseLocal;
+  selectiveChoice.retentionChoices = {{reusedStorage, "sram", {}, {}, ProgramDataPolicy::RetainAcrossUsers}};
+  ProgramGraph selective;
+  if (!planProgramDataOrganization(a, target, selectiveChoice, selective, error) ||
+      selective.transferBytes != retained.transferBytes ||
+      selective.instances.size() != local.instances.size() ||
+      !checkProgramDataOrganization(a, target, selectiveChoice, selective, error)) {
+    llvm::errs() << "selective data reuse failed: " << error << "\n";
+    return 1;
+  }
+  ++checks;
+  auto scopedJSON = serializeProgramDataRetention(selectiveChoice.retentionChoices);
+  std::vector<ProgramDataRetentionChoice> parsedRules;
+  if (!parseProgramDataRetention(scopedJSON, parsedRules, error) || parsedRules != selectiveChoice.retentionChoices)
+    return 1;
+  ++checks;
+  auto selectiveLocal = selectiveChoice;
+  selectiveLocal.policy = ProgramDataPolicy::RetainAcrossUsers;
+  selectiveLocal.retentionChoices[0].policy = ProgramDataPolicy::PhaseLocal;
+  ProgramGraph selectiveReload;
+  if (!planProgramDataOrganization(a, target, selectiveLocal, selectiveReload, error) ||
+      selectiveReload.transferBytes != local.transferBytes)
+    return 1;
+  ++checks;
+  auto invalidRule = selectiveChoice;
+  invalidRule.retentionChoices.push_back(invalidRule.retentionChoices[0]);
+  ProgramGraph rejectedRule;
+  if (planProgramDataOrganization(a, target, invalidRule, rejectedRule, error)) return 1;
+  ++checks;
+  invalidRule = selectiveChoice;
+  invalidRule.retentionChoices[0].offsets = {0};
+  invalidRule.retentionChoices[0].sizes = {8};
+  if (planProgramDataOrganization(a, target, invalidRule, rejectedRule, error)) return 1;
+  ++checks;
+  invalidRule = selectiveChoice;
+  invalidRule.retentionChoices[0].memory = "missing-memory";
+  if (planProgramDataOrganization(a, target, invalidRule, rejectedRule, error)) return 1;
+  ++checks;
+  auto forgedRules = selective;
+  forgedRules.retentionChoices.clear();
+  if (checkProgramDataOrganization(a, target, selectiveChoice, forgedRules, error)) return 1;
+  ++checks;
+  auto reuseBaseline = choice;
+  reuseBaseline.policy = ProgramDataPolicy::PhaseLocal;
+  auto reuseSearch = searchProgramDataReuse(local, target, reuseBaseline);
+  if (!reuseSearch.search.hasBest || reuseSearch.graph.transferBytes != 64 ||
+      reuseSearch.graph.instances.size() != local.instances.size() ||
+      !checkProgramGraph(reuseSearch.graph, error)) {
+    llvm::errs() << "automatic data reuse search failed: " << error << "\n";
+    llvm::errs() << llvm::json::Value(std::move(reuseSearch.search.report)) << "\n";
+    return 1;
+  }
   ++checks;
   auto reject = [&](const char *name,
                     std::function<void(ProgramCommunicationPlan &)> mutate) {

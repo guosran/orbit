@@ -173,6 +173,9 @@ struct GenericMappingPlan {
       "single-logical-fifo-per-stage-storage-direction";
   // Requested maximum iterations per loop; empty means automatic sizing.
   std::vector<int64_t> tileSizes;
+  // Task-local source-axis choices override tileSizes. They are checked against
+  // source policy independently, including after regional task reindexing.
+  std::map<size_t, std::vector<int64_t>> taskTileSizes;
   GenericDirectAIRCost directCost;
   bool hasCost = false;
   double estimatedMs = 0;
@@ -180,6 +183,11 @@ struct GenericMappingPlan {
          theoreticalPerByteMs = 0;
   std::string costProvenance = "unknown: direct AIR path not calibrated";
 };
+inline const std::vector<int64_t> &
+genericTaskTileSizes(const GenericMappingPlan &plan, size_t task) {
+  auto found = plan.taskTileSizes.find(task);
+  return found == plan.taskTileSizes.end() ? plan.tileSizes : found->second;
+}
 // Resolved scope queries are shared with lowering; no backend placement
 // inference.
 const GenericResidencyScope *genericResidencyScope(const GenericMappingPlan &,

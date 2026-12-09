@@ -36,6 +36,13 @@ python3 test/run_core_regressions.py \
 
 `--amoeba-tool` and `--air-tool` opt into their compiler/code-generation tests. Runtime experiments and real-model regression belong to the companion artifact.
 
+The opt-in [region graph selector](docs/taskflow-graph-optimizer-design.md#implemented-opt-in-selector)
+adds lazy overlapping-cover search, bounded typed e-graphs, exact source
+coarsening and advisory analytical replica estimates.
+Use `orbit-region-memo` for native public search or `taskflow-graph-opt` for a
+registered external operator catalogue. Run its compiler-only contracts with
+`cmake --build /path/to/core-build --target check-taskflow-region-search check-taskflow-egraph check-taskflow-region-scalability`.
+
 ## Backends and experiments
 
 ```sh

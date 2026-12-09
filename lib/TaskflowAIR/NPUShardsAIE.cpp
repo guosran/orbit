@@ -1,6 +1,7 @@
 #include "Taskflow/AIRBackend.h"
 #include "Taskflow/GenericMapping.h"
 #include "Taskflow/NPUIndependentShards.h"
+#include "Taskflow/TaskflowReplica.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Verifier.h"
@@ -61,6 +62,19 @@ bool orbit::taskflow::checkNPUIndependentAIE(ModuleOp source,
                                              int64_t requested, ModuleOp actual,
                                              j::Value &receipt,
                                              std::string &e) {
+  if (hasTaskflowReplicaGroups(source)) {
+    bool matches = true;
+    source.walk([&](Operation *operation) {
+      if (auto count =
+              operation->getAttrOfType<IntegerAttr>("orbit.replica.count"))
+        if (!count.getType().isInteger(64) ||
+            (requested > 0 && count.getInt() != requested))
+          matches = false;
+    });
+    if (!matches)
+      return reject(e, "requested shard count differs from source contract");
+    return checkNPUPlacedAIE(source, config, actual, receipt, e);
+  }
   receipt =
       j::Object{{"valid", false}, {"schema", "orbit.npu-independent-aie.v22"}};
   if (failed(verify(actual)))
@@ -123,7 +137,7 @@ bool orbit::taskflow::checkNPUIndependentAIE(ModuleOp source,
     return reject(e, "explicit device/runtime references required");
   auto *device = findDevice(actual, ref.getValue());
   // Installed mlir-aie AIEDevice::npu2 encodes as 8. This checker does not
-  // silently reuse its four-column resource model for a different device.
+  // silently reuse the selected npu2 resource model for a different device.
   if (device && number(device, "device") != 8)
     return reject(e,
                   "independent shard resource model requires the npu2 target");
@@ -182,12 +196,9 @@ bool orbit::taskflow::checkNPUIndependentAIE(ModuleOp source,
       int64_t owner = -1;
       for (auto &entry : coordinateOwners)
         if (entry.first.first == number(&o, "col")) {
-          if (owner >= 0)
-            return reject(e,
-                          "shared shim columns are outside independent subset");
-          owner = entry.second;
+          owner = owner == -1 ? int64_t(entry.second) : -2;
         }
-      if (owner < 0)
+      if (owner == -1)
         return reject(e, "unbound extra shim tile");
       if (o.getNumResults() != 1)
         return reject(e, "malformed shim tile");
@@ -195,6 +206,7 @@ bool orbit::taskflow::checkNPUIndependentAIE(ModuleOp source,
     }
   std::vector<int64_t> topOwners;
   std::map<std::string, int64_t> streamOwners;
+  std::map<std::string, bool> streamInputs;
   std::set<std::tuple<int64_t, int64_t, int64_t>> channels;
   Operation *runtime = nullptr;
   for (auto &o : device->getRegion(0).front()) {
@@ -214,12 +226,35 @@ bool orbit::taskflow::checkNPUIndependentAIE(ModuleOp source,
         auto *tile = o.getOperand(0).getDefiningOp();
         auto direction = number(&o, "channel_dir"),
              channel = number(&o, "channel_index");
+        // A shim tile may serve distinct cores through different channels.
+        // Derive the stream's owner from its concrete direction/channel flow,
+        // rather than assigning the entire shared tile to one source instance.
+        size_t matches = 0;
+        for (auto &flow : device->getRegion(0).front()) {
+          if (!named(&flow, "aie.flow") || flow.getNumOperands() != 2)
+            continue;
+          bool incoming = direction == 1;
+          Value shim = flow.getOperand(incoming ? 0 : 1);
+          Value coreTile = flow.getOperand(incoming ? 1 : 0);
+          if (shim != o.getOperand(0) ||
+              number(&flow, incoming ? "source_channel" : "dest_channel") !=
+                  channel)
+            continue;
+          auto found = tileOwners.find(coreTile);
+          if (found == tileOwners.end() || found->second < 0)
+            continue;
+          owner = found->second;
+          ++matches;
+        }
         if (!s || number(tile, "row") != 0 || direction < 0 || direction > 1 ||
-            channel < 0 || channel > 1 ||
+            channel < 0 || channel > 1 || matches != 1 ||
             !channels.emplace(number(tile, "col"), direction, channel).second ||
             !streamOwners.emplace(s.str(), owner).second)
           return reject(e, "duplicate/invalid actual shim channel");
+        streamInputs[s.str()] = direction == 1;
       }
+      if (owner < 0)
+        return reject(e, "compute resource cannot be owned by a shared shim");
       if (named(&o, "aie.lock") &&
           (number(&o, "lockID") < 0 || number(&o, "lockID") > 15))
         return reject(e, "unsupported physical lock index");
@@ -250,15 +285,19 @@ bool orbit::taskflow::checkNPUIndependentAIE(ModuleOp source,
       }
     } else if (named(&o, "aie.flow")) {
       if (o.getNumOperands() != 2 || !tileOwners.count(o.getOperand(0)) ||
-          !tileOwners.count(o.getOperand(1)) ||
-          tileOwners[o.getOperand(0)] != tileOwners[o.getOperand(1)])
+          !tileOwners.count(o.getOperand(1)))
         return reject(e, "cross-owner/unknown flow");
       auto *a = o.getOperand(0).getDefiningOp(),
            *b = o.getOperand(1).getDefiningOp();
-      if (!((number(a, "row") == 0 && number(b, "row") == 2) ||
-            (number(a, "row") == 2 && number(b, "row") == 0)))
+      if (!((number(a, "row") == 0 && number(b, "row") >= 2) ||
+            (number(a, "row") >= 2 && number(b, "row") == 0)))
         return reject(e, "only direct shim/compute flows are supported");
-      owner = tileOwners[o.getOperand(0)];
+      bool incoming = number(a, "row") == 0;
+      owner = tileOwners[o.getOperand(incoming ? 1 : 0)];
+      auto shimOwner = tileOwners[o.getOperand(incoming ? 0 : 1)];
+      if (owner < 0 || (shimOwner >= 0 && shimOwner != owner) ||
+          number(a, "col") != number(b, "col"))
+        return reject(e, "flow escapes selected core/shim column");
     } else if (named(&o, "aie.runtime_sequence")) {
       auto runtimeName = field<StringAttr>(&o, "sym_name");
       if (runtime || !runtimeName ||
@@ -331,7 +370,7 @@ bool orbit::taskflow::checkNPUIndependentAIE(ModuleOp source,
   size_t ordinal = 0;
   for (auto &o : device->getRegion(0).front()) {
     auto owner = topOwners[ordinal++];
-    if (owner >= 0)
+    if (owner >= 0 || owner == -2)
       for (auto v : o.getResults())
         ownedValues[v] = owner;
   }
@@ -354,7 +393,11 @@ bool orbit::taskflow::checkNPUIndependentAIE(ModuleOp source,
         if (definition == &top || top.isProperAncestor(definition))
           continue;
         auto found = ownedValues.find(v);
-        if (found == ownedValues.end() || found->second != owner)
+        bool sharedShim =
+            found != ownedValues.end() && found->second == -2 &&
+            (named(&top, "aie.flow") || named(&top, "aie.shim_dma_allocation"));
+        if (found == ownedValues.end() ||
+            (found->second != owner && !sharedShim))
           bad = true;
       }
     });
@@ -423,12 +466,14 @@ bool orbit::taskflow::checkNPUIndependentAIE(ModuleOp source,
             elements != length || length > 1000000 || offset > upper - length)
           return reject(
               e, "actual host BD is outside its exact contiguous shard region");
-        bool input = original.storages[abiStorages[ai]].role == "input";
-        if (!input && original.storages[abiStorages[ai]].role != "output")
+        bool input = streamInputs[alloc.getValue().str()];
+        auto role = original.storages[abiStorages[ai]].role;
+        if ((input && !isInputStorageRole(role)) ||
+            (!input && !isOutputStorageRole(role)))
           return reject(e,
                         "unexpected host temporary in independent shard ABI");
         inputTasks[o.getResult(0)] = input;
-        if (original.storages[abiStorages[ai]].role == "output")
+        if (!input)
           for (int64_t k = offset; k < offset + length; ++k)
             if (++writes[ai][k] != 1)
               return reject(e, "duplicate host output write");
@@ -474,7 +519,7 @@ bool orbit::taskflow::checkNPUIndependentAIE(ModuleOp source,
       return reject(e, "output task requires exactly one completion await");
   }
   for (size_t i = 0; i < abiStorages.size(); ++i)
-    if (original.storages[abiStorages[i]].role == "output") {
+    if (isOutputStorageRole(original.storages[abiStorages[i]].role)) {
       auto type =
           cast<MemRefType>(original.storages[abiStorages[i]].root.getType());
       if (writes[i].size() != size_t(type.getNumElements()))
@@ -535,7 +580,10 @@ bool orbit::taskflow::checkNPUIndependentAIE(ModuleOp source,
     i = 0;
     for (auto &o : block) {
       auto owner = topOwners[i++];
-      if (owner >= 0 && owner != int64_t(selected))
+      auto &placement = *placements[selected].getAsObject();
+      if ((owner >= 0 && owner != int64_t(selected)) ||
+          (owner == -2 && named(&o, "aie.tile") &&
+           number(&o, "col") != *placement.getInteger("column")))
         erase.push_back(&o);
     }
     for (auto *o : llvm::reverse(erase)) {
@@ -546,8 +594,11 @@ bool orbit::taskflow::checkNPUIndependentAIE(ModuleOp source,
     bool good = true;
     OpBuilder builder(source.getContext());
     projection->walk([&](Operation *o) {
-      if (named(o, "aie.tile"))
+      if (named(o, "aie.tile")) {
         good &= setField(o, "col", builder.getI32IntegerAttr(0));
+        if (number(o, "row") >= 2)
+          good &= setField(o, "row", builder.getI32IntegerAttr(2));
+      }
       if (named(o, "aie.runtime_sequence")) {
         auto *b = &o->getRegion(0).front();
         if (b->getNumArguments() != analysis.function.getNumArguments()) {
@@ -569,7 +620,8 @@ bool orbit::taskflow::checkNPUIndependentAIE(ModuleOp source,
           return;
         }
         SmallVector<int64_t> shape(type.getShape());
-        shape[0] = *record.getInteger("row_count");
+        if (!record.getBoolean("source_coordinates_global").value_or(false))
+          shape[0] = *record.getInteger("row_count");
         o->getResult(0).setType(MemRefType::get(shape, type.getElementType(),
                                                 type.getLayout(),
                                                 type.getMemorySpace()));
@@ -587,7 +639,10 @@ bool orbit::taskflow::checkNPUIndependentAIE(ModuleOp source,
       int64_t stride = 1;
       for (auto n : type.getShape().drop_front())
         stride *= n;
-      int64_t delta = *record.getInteger("row_offset") * stride;
+      int64_t delta =
+          record.getBoolean("source_coordinates_global").value_or(false)
+              ? 0
+              : *record.getInteger("row_offset") * stride;
       auto old = field<IntegerAttr>(o, "static_offset");
       if (!old || old.getInt() < delta) {
         good = false;

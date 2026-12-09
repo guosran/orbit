@@ -1,16 +1,22 @@
 #include "TaskflowDialect/TaskflowOps.h"
+#include "Taskflow/GraphRewriteLegality.h"
 #include "Taskflow/OutputCoordinateProof.h"
 #include "TaskflowDialect/TaskflowDialect.h"
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/DialectImplementation.h"
 #include "mlir/IR/OpImplementation.h"
 #include "mlir/IR/Verifier.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/ScopeExit.h"
 #include <algorithm>
 #include <cstddef>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <utility>
@@ -177,8 +183,16 @@ static bool hasOnlyJoinUseThroughCasts(Value state, TaskflowJoinOp join) {
          state.use_begin()->getOwner() == expectedOwner;
 }
 
+// Recursive completion proofs carry one local active set. Forged cyclic SSA
+// must fail instead of recursing through completion metadata indefinitely.
+static LogicalResult verifyJoinCoverage(TaskflowJoinOp join,
+                                        DenseSet<Operation *> &active);
+static LogicalResult verifyReadBarrier(TaskflowReadCompletionJoinOp barrier,
+                                       DenseSet<Operation *> &active);
+
 static FailureOr<std::pair<SmallVector<int64_t>, SmallVector<int64_t>>>
-stateRegion(Value state, Value expectedBase, int64_t selectedAxis = -1) {
+stateRegion(Value state, Value expectedBase, int64_t selectedAxis,
+            DenseSet<Operation *> &active) {
   // Compatible memref casts change the view type, not the storage or the
   // completion token. Do not follow subviews or other alias-producing ops.
   auto stripCasts = [](Value value) {
@@ -189,7 +203,8 @@ stateRegion(Value state, Value expectedBase, int64_t selectedAxis = -1) {
   state = stripCasts(state);
   Value originalBase = stripCasts(expectedBase);
   if (auto join = state.getDefiningOp<TaskflowJoinOp>()) {
-    if (stripCasts(join.getBase()) != originalBase)
+    if (stripCasts(join.getBase()) != originalBase ||
+        failed(verifyJoinCoverage(join, active)))
       return failure();
     return std::make_pair(SmallVector<int64_t>(join.getRegionLower()),
                           SmallVector<int64_t>(join.getRegionUpper()));
@@ -204,17 +219,80 @@ stateRegion(Value state, Value expectedBase, int64_t selectedAxis = -1) {
   if (stateIt == task.getDoneWrites().end())
     return failure();
   const size_t writeIndex = stateIt - task.getDoneWrites().begin();
-  if (stripCasts(task.getWillWrites()[writeIndex]) != originalBase)
+  Value writeVersion = stripCasts(task.getWillWrites()[writeIndex]);
+  DenseSet<Value> forwarded;
+  while (writeVersion != originalBase &&
+         forwarded.insert(writeVersion).second) {
+    if (auto reader = writeVersion.getDefiningOp<TaskflowTaskOp>()) {
+      unsigned result = 0, input = 0;
+      if (taskReadResultInput(reader, writeVersion, result, input)) {
+        writeVersion = stripCasts(reader.getWillReads()[input]);
+        continue;
+      }
+      // Ordered accumulation partitions forward a real previous write state.
+      // This follows the dependence version only; the final child's actual
+      // indexed stores below must still prove the complete output rectangle.
+      auto write = llvm::find(reader.getDoneWrites(), writeVersion);
+      if (write == reader.getDoneWrites().end())
+        break;
+      unsigned slot = write - reader.getDoneWrites().begin();
+      auto yield = dyn_cast<TaskflowYieldOp>(
+          reader.getBody().front().getTerminator());
+      if (!yield || slot >= reader.getWillWrites().size() ||
+          slot >= yield.getDoneWrites().size())
+        break;
+      auto argument = dyn_cast<BlockArgument>(yield.getDoneWrites()[slot]);
+      if (!argument || argument.getOwner() != &reader.getBody().front() ||
+          argument.getArgNumber() != reader.getWillReads().size() + slot)
+        break;
+      writeVersion = stripCasts(reader.getWillWrites()[slot]);
+      continue;
+    }
+    if (auto barrier =
+            writeVersion.getDefiningOp<TaskflowReadCompletionJoinOp>()) {
+      auto kind =
+          barrier->getAttrOfType<StringAttr>("orbit.read_completion.kind");
+      if (!kind || kind.getValue() != "barrier" ||
+          failed(verifyReadBarrier(barrier, active)))
+        break;
+      writeVersion = stripCasts(barrier.getBaseState());
+      continue;
+    }
+    break;
+  }
+  if (writeVersion != originalBase)
     return failure();
   // The write dependence state can be a prior task's completion token while
   // the original-write operand remains its storage root. Preserve the exact
-  // state-version check above and independently authenticate that root.
+  // state-version/read-forwarding check above and independently authenticate
+  // that root.
   DenseSet<Value> baseVisited, writeVisited;
   FailureOr<Value> baseRoot =
       resolveTaskflowStorageRoot(originalBase, baseVisited);
   FailureOr<Value> writeRoot = resolveTaskflowStorageRoot(
       task.getOriginalWriteMemrefs()[writeIndex], writeVisited);
   if (failed(baseRoot) || failed(writeRoot) || *baseRoot != *writeRoot)
+    return failure();
+
+  // A completion result forwards the storage named by its actual yield.
+  // Equal memref types and a correct store rectangle do not prove that the
+  // yielded handle denotes the declared output. Compatible casts and another
+  // body argument naming the same storage remain valid aliases.
+  if (!task.getBody().hasOneBlock())
+    return failure();
+  auto taskYield =
+      dyn_cast<TaskflowYieldOp>(task.getBody().front().getTerminator());
+  if (!taskYield || writeIndex >= taskYield.getDoneWrites().size())
+    return failure();
+  Value yielded = stripCasts(taskYield.getDoneWrites()[writeIndex]);
+  auto argument = dyn_cast<BlockArgument>(yielded);
+  if (!argument || argument.getOwner() != &task.getBody().front() ||
+      argument.getArgNumber() >= task->getNumOperands())
+    return failure();
+  DenseSet<Value> yieldedVisited;
+  auto yieldedRoot = resolveTaskflowStorageRoot(
+      task->getOperand(argument.getArgNumber()), yieldedVisited);
+  if (failed(yieldedRoot) || *yieldedRoot != *baseRoot)
     return failure();
 
   // Multi-output post-Neura tasks carry one exact rectangle per completion
@@ -225,7 +303,25 @@ stateRegion(Value state, Value expectedBase, int64_t selectedAxis = -1) {
       task->getAttrOfType<ArrayAttr>("amoeba.tiling.output_region_lowers");
   auto uppers =
       task->getAttrOfType<ArrayAttr>("amoeba.tiling.output_region_uppers");
-  if (task.getWillWrites().size() > 1) {
+  auto matchesOutputWitness = [&](ArrayRef<int64_t> lower,
+                                  ArrayRef<int64_t> upper) {
+    if (!lowers && !uppers)
+      return true;
+    if (!lowers || !uppers || lowers.size() != task.getWillWrites().size() ||
+        uppers.size() != lowers.size())
+      return false;
+    auto claimedLower = dyn_cast<DenseI64ArrayAttr>(lowers[writeIndex]);
+    auto claimedUpper = dyn_cast<DenseI64ArrayAttr>(uppers[writeIndex]);
+    return claimedLower && claimedUpper &&
+           llvm::equal(claimedLower.asArrayRef(), lower) &&
+           llvm::equal(claimedUpper.asArrayRef(), upper);
+  };
+  bool publicBody = false;
+  task.walk([&](Operation *operation) {
+    publicBody |=
+        isa<TaskflowHyperblockOp, affine::AffineForOp, scf::ForOp>(operation);
+  });
+  if (task.getWillWrites().size() > 1 && !publicBody) {
     auto proof = analyzeOutputCoordinates(task, selectedAxis,
                                           static_cast<unsigned>(writeIndex));
     if (!proof.proven) {
@@ -240,31 +336,18 @@ stateRegion(Value state, Value expectedBase, int64_t selectedAxis = -1) {
     auto actual = regionFromOutputProof(proof, baseType);
     if (failed(actual))
       return failure();
-    if (lowers || uppers) {
-      if (!lowers || !uppers || lowers.size() != task.getWillWrites().size() ||
-          uppers.size() != lowers.size())
-        return failure();
-      auto lower = dyn_cast<DenseI64ArrayAttr>(lowers[writeIndex]);
-      auto upper = dyn_cast<DenseI64ArrayAttr>(uppers[writeIndex]);
-      if (!lower || !upper ||
-          static_cast<size_t>(lower.size()) != actual->first.size() ||
-          static_cast<size_t>(upper.size()) != actual->second.size() ||
-          !llvm::equal(lower.asArrayRef(), actual->first) ||
-          !llvm::equal(upper.asArrayRef(), actual->second))
-        return failure();
-    }
+    if (!matchesOutputWitness(actual->first, actual->second))
+      return failure();
     return std::move(*actual);
   }
 
-  if (task.getWillWrites().size() != 1)
-    return failure();
   // Replica tasks carry a copied output-counter map only after the private
   // materializer has proved it from the actual Neura indexed accesses.  The
   // join verifier must independently re-derive that map; accepting the attr
   // by itself would let a forged permutation make a non-disjoint join look
   // legal.
   if (task->hasAttr("amoeba.replica.output_counter_axes")) {
-    if (!baseType)
+    if (task.getWillWrites().size() != 1 || !baseType)
       return failure();
     auto proof = analyzeOutputCoordinates(task, selectedAxis);
     if (!proof.proven) {
@@ -292,11 +375,95 @@ stateRegion(Value state, Value expectedBase, int64_t selectedAxis = -1) {
     if (auto counter = dyn_cast<TaskflowCounterOp>(&operation))
       counters.push_back(counter);
   size_t outputRank = baseType ? static_cast<size_t>(baseType.getRank()) : 0;
+  if (counters.empty() && baseType && baseType.hasStaticShape()) {
+    // Counter-to-loop normalization must preserve joins. Reconstruct the
+    // rectangle from actual unconditional indexed stores, never copied tile
+    // attributes. Tensor coordinates must be distinct direct induction values;
+    // omitted reduction loops may revisit the same complete rectangle.
+    struct LoopRegion {
+      Operation *operation;
+      Value induction;
+      int64_t lower, upper;
+    };
+    SmallVector<LoopRegion> loops;
+    memref::StoreOp outputStore;
+    bool valid = true;
+    Value output = task.getBody().front().getArgument(
+        task.getWillReads().size() + writeIndex);
+    task.walk<WalkOrder::PreOrder>([&](Operation *op) {
+      if (op == task.getOperation() || isa<TaskflowYieldOp>(op))
+        return;
+      if (auto loop = dyn_cast<affine::AffineForOp>(op)) {
+        if (!loop.hasConstantLowerBound() || !loop.hasConstantUpperBound() ||
+            loop.getStepAsInt() != 1 || loop.getNumIterOperands() ||
+            (!loops.empty() && !loops.back().operation->isProperAncestor(op))) {
+          valid = false;
+          return;
+        }
+        loops.push_back({op, loop.getInductionVar(),
+                         loop.getConstantLowerBound(),
+                         loop.getConstantUpperBound()});
+      } else if (auto loop = dyn_cast<scf::ForOp>(op)) {
+        auto lower = constantIndex(loop.getLowerBound());
+        auto upper = constantIndex(loop.getUpperBound());
+        auto step = constantIndex(loop.getStep());
+        if (!lower || !upper || !step || *step != 1 ||
+            (!loops.empty() && !loops.back().operation->isProperAncestor(op))) {
+          valid = false;
+          return;
+        }
+        loops.push_back({op, loop.getInductionVar(), *lower, *upper});
+      } else if (auto store = dyn_cast<memref::StoreOp>(op)) {
+        if (store.getMemRef() != output) {
+          auto argument = dyn_cast<BlockArgument>(store.getMemRef());
+          if (!argument || argument.getOwner() != &task.getBody().front() ||
+              argument.getArgNumber() >= task->getNumOperands()) {
+            valid = false;
+            return;
+          }
+          DenseSet<Value> visited;
+          auto root = resolveTaskflowStorageRoot(
+              task->getOperand(argument.getArgNumber()), visited);
+          if (failed(root) || !provesDistinctTaskStorage(*root, *baseRoot))
+            valid = false;
+          return;
+        }
+        if (outputStore)
+          valid = false;
+        outputStore = store;
+      } else if (!isa<affine::AffineYieldOp, scf::YieldOp, memref::LoadOp>(
+                     op) &&
+                 (op->getNumRegions() || !isPure(op) ||
+                  !isMemoryEffectFree(op))) {
+        valid = false;
+      }
+    });
+    if (!valid || !outputStore || loops.size() < outputRank ||
+        outputStore.getIndices().size() != outputRank)
+      return failure();
+    DenseSet<Value> used;
+    for (auto [axis, index] : llvm::enumerate(outputStore.getIndices())) {
+      auto loop = llvm::find_if(
+          loops, [&](auto candidate) { return candidate.induction == index; });
+      if (loop == loops.end() || !used.insert(index).second ||
+          !loop->operation->isProperAncestor(outputStore.getOperation()))
+        return failure();
+      int64_t lb = loop->lower;
+      int64_t ub = loop->upper;
+      if (lb < 0 || ub <= lb || ub > baseType.getDimSize(axis))
+        return failure();
+      lower.push_back(lb);
+      upper.push_back(ub);
+    }
+    if (!matchesOutputWitness(lower, upper))
+      return failure();
+    return std::make_pair(std::move(lower), std::move(upper));
+  }
   if (!baseType || counters.size() < outputRank)
     return failure();
-  // A reduction kernel may retain a K counter in addition to the output
-  // counters.  Completion regions describe the written memref, so ignore
-  // those trailing reduction counters when recovering the tile region.
+  // Authenticate the counter chain before deriving each output dimension
+  // from the actual store. Projected reduction axes are absent from the
+  // completion rectangle; permutations retain their actual dimension order.
   for (auto [index, counter] : llvm::enumerate(counters)) {
     std::optional<int64_t> lb = constantIndex(counter.getLowerBound());
     std::optional<int64_t> ub = constantIndex(counter.getUpperBound());
@@ -306,12 +473,80 @@ stateRegion(Value state, Value expectedBase, int64_t selectedAxis = -1) {
         (index != 0 &&
          counter.getParentIndex() != counters[index - 1].getCounterIndex()))
       return failure();
-    if (index < outputRank) {
-      lower.push_back(*lb);
-      upper.push_back(*ub);
+  }
+  TaskflowHyperblockOp kernel;
+  for (Operation &operation : task.getBody().front())
+    if (auto body = dyn_cast<TaskflowHyperblockOp>(operation)) {
+      if (kernel)
+        return failure();
+      kernel = body;
+    }
+  if (kernel) {
+    if (!kernel.getBody().hasOneBlock() ||
+        kernel.getIndices().size() != counters.size() ||
+        kernel.getBody().front().getNumArguments() < outputRank)
+      return failure();
+    for (auto [axis, index] : llvm::enumerate(kernel.getIndices()))
+      if (index != counters[axis].getCounterIndex())
+        return failure();
+    Value output = task.getBody().front().getArgument(
+        task.getWillReads().size() + writeIndex);
+    unsigned stores = 0;
+    bool valid = true;
+    kernel.walk([&](memref::StoreOp store) {
+      if (store.getMemRef() == output) {
+        ++stores;
+        if (store->getBlock() != &kernel.getBody().front() ||
+            store.getIndices().size() != outputRank) {
+          valid = false;
+          return;
+        }
+        DenseSet<Value> used;
+        for (auto [dimension, index] : llvm::enumerate(store.getIndices())) {
+          auto argument = dyn_cast<BlockArgument>(index);
+          if (!argument || argument.getOwner() != &kernel.getBody().front() ||
+              argument.getArgNumber() >= counters.size() ||
+              !used.insert(index).second) {
+            valid = false;
+            return;
+          }
+          auto counter = counters[argument.getArgNumber()];
+          int64_t lb = *constantIndex(counter.getLowerBound());
+          int64_t ub = *constantIndex(counter.getUpperBound());
+          if (lb < 0 || ub > baseType.getDimSize(dimension)) {
+            valid = false;
+            return;
+          }
+          lower.push_back(lb);
+          upper.push_back(ub);
+        }
+        return;
+      }
+      auto argument = dyn_cast<BlockArgument>(store.getMemRef());
+      if (!argument || argument.getOwner() != &task.getBody().front() ||
+          argument.getArgNumber() >= task->getNumOperands()) {
+        valid = false;
+        return;
+      }
+      DenseSet<Value> visited;
+      auto root = resolveTaskflowStorageRoot(
+          task->getOperand(argument.getArgNumber()), visited);
+      valid &= succeeded(root) && provesDistinctTaskStorage(*root, *baseRoot);
+    });
+    if (!valid || stores != 1)
+      return failure();
+  } else if (task.getWillWrites().size() > 1) {
+    // Backend-specific multi-output bodies need the indexed-access provider
+    // above; counter metadata alone cannot prove which slot was written.
+    return failure();
+  }
+  if (!kernel) {
+    for (auto counter : llvm::ArrayRef(counters).take_front(outputRank)) {
+      lower.push_back(*constantIndex(counter.getLowerBound()));
+      upper.push_back(*constantIndex(counter.getUpperBound()));
     }
   }
-  if (lower.empty())
+  if (lower.empty() || !matchesOutputWitness(lower, upper))
     return failure();
   return std::make_pair(std::move(lower), std::move(upper));
 }
@@ -340,40 +575,49 @@ LogicalResult TaskflowTaskOp::verify() {
   return success();
 }
 
-LogicalResult TaskflowJoinOp::verify() {
-  if (getTileStates().size() < 2)
-    return emitOpError("requires at least two tile states");
-  auto type = dyn_cast<MemRefType>(getBase().getType());
-  if (!type || !type.hasStaticShape() || getJoined().getType() != type)
-    return emitOpError(
+namespace {
+static LogicalResult verifyJoinCoverage(TaskflowJoinOp join,
+                                        DenseSet<Operation *> &active) {
+  if (!active.insert(join.getOperation()).second)
+    return join.emitOpError("contains a cyclic completion proof");
+  auto cleanup =
+      llvm::make_scope_exit([&] { active.erase(join.getOperation()); });
+  if (join.getTileStates().size() < 2)
+    return join.emitOpError("requires at least two tile states");
+  auto type = dyn_cast<MemRefType>(join.getBase().getType());
+  if (!type || !type.hasStaticShape() || join.getJoined().getType() != type)
+    return join.emitOpError(
         "requires one static memref type for base, states, and result");
-  int64_t axis = getAxis();
-  ArrayRef<int64_t> parentLower = getRegionLower();
-  ArrayRef<int64_t> parentUpper = getRegionUpper();
+  int64_t axis = join.getAxis();
+  ArrayRef<int64_t> parentLower = join.getRegionLower();
+  ArrayRef<int64_t> parentUpper = join.getRegionUpper();
   if (axis < 0 || axis >= type.getRank() ||
       parentLower.size() != static_cast<size_t>(type.getRank()) ||
       parentUpper.size() != static_cast<size_t>(type.getRank()))
-    return emitOpError("has invalid axis or parent region rank");
+    return join.emitOpError("has invalid axis or parent region rank");
   for (int64_t dim = 0; dim < type.getRank(); ++dim)
     if (parentLower[dim] < 0 || parentUpper[dim] <= parentLower[dim] ||
         parentUpper[dim] > type.getShape()[dim])
-      return emitOpError("parent region is outside the static memref shape");
+      return join.emitOpError(
+          "parent region is outside the static memref shape");
 
   SmallVector<std::pair<int64_t, int64_t>> intervals;
   llvm::SmallDenseSet<Value, 8> uniqueStates;
-  for (Value state : getTileStates()) {
+  for (Value state : join.getTileStates()) {
     if (state.getType() != type || !uniqueStates.insert(state).second)
-      return emitOpError("requires distinct tile states of the base type");
-    auto region = stateRegion(state, getBase(), axis);
+      return join.emitOpError("requires distinct tile states of the base type");
+    auto region = stateRegion(state, join.getBase(), axis, active);
     if (failed(region) || region->first.size() != parentLower.size() ||
         region->second.size() != parentUpper.size())
-      return emitOpError("cannot prove a tile state's static region and base");
+      return join.emitOpError(
+          "cannot prove a tile state's static region and base");
     for (int64_t dim = 0; dim < type.getRank(); ++dim) {
       if (dim == axis)
         continue;
       if (region->first[dim] != parentLower[dim] ||
           region->second[dim] != parentUpper[dim])
-        return emitOpError("tile regions differ outside the selected axis");
+        return join.emitOpError(
+            "tile regions differ outside the selected axis");
     }
     intervals.push_back({region->first[axis], region->second[axis]});
   }
@@ -381,15 +625,112 @@ LogicalResult TaskflowJoinOp::verify() {
   int64_t cursor = parentLower[axis];
   for (auto [lower, upper] : intervals) {
     if (lower != cursor || upper <= lower)
-      return emitOpError("tile regions overlap or leave a gap");
+      return join.emitOpError("tile regions overlap or leave a gap");
     cursor = upper;
   }
   if (cursor != parentUpper[axis])
-    return emitOpError("tile regions do not exactly cover the parent region");
+    return join.emitOpError(
+        "tile regions do not exactly cover the parent region");
   return success();
 }
 
+} // namespace
+
+LogicalResult TaskflowJoinOp::verify() {
+  DenseSet<Operation *> active;
+  return verifyJoinCoverage(*this, active);
+}
+
+namespace {
+static LogicalResult verifyReadBarrier(TaskflowReadCompletionJoinOp barrier,
+                                       DenseSet<Operation *> &active) {
+  if (!active.insert(barrier.getOperation()).second)
+    return barrier.emitOpError("contains a cyclic completion proof");
+  auto cleanup =
+      llvm::make_scope_exit([&] { active.erase(barrier.getOperation()); });
+  if (auto kind =
+          barrier->getAttrOfType<StringAttr>("orbit.read_completion.kind")) {
+    if (kind.getValue() != "barrier" || barrier.getTileStates().size() < 2)
+      return barrier.emitOpError(
+          "requires a public barrier with at least two read states");
+    DenseSet<Value> expectedVisited;
+    auto expectedRoot =
+        resolveTaskflowStorageRoot(barrier.getBaseState(), expectedVisited);
+    if (failed(expectedRoot))
+      return barrier.emitOpError(
+          "read barrier base has no actual storage root");
+    DenseSet<Operation *> readers;
+    std::function<LogicalResult(Value)> collect =
+        [&](Value token) -> LogicalResult {
+      if (token.getType() != barrier.getBaseState().getType())
+        return failure();
+      if (auto nested = token.getDefiningOp<TaskflowReadCompletionJoinOp>()) {
+        if (nested.getOriginalRoot() != barrier.getOriginalRoot() ||
+            failed(verifyReadBarrier(nested, active)))
+          return failure();
+        for (Value member : nested.getTileStates())
+          if (failed(collect(member)))
+            return failure();
+        return success();
+      }
+      auto task = token.getDefiningOp<TaskflowTaskOp>();
+      unsigned result = 0, input = 0;
+      if (!task || task->getParentRegion() != barrier->getParentRegion() ||
+          !taskReadResultInput(task, token, result, input) ||
+          task.getOriginalReadMemrefs()[input] != barrier.getOriginalRoot() ||
+          !readers.insert(task.getOperation()).second)
+        return failure();
+      DenseSet<Value> visited;
+      auto actualRoot =
+          resolveTaskflowStorageRoot(task.getWillReads()[input], visited);
+      return success(succeeded(actualRoot) && *actualRoot == *expectedRoot);
+    };
+    for (Value state : barrier.getTileStates())
+      if (failed(collect(state)))
+        return barrier.emitOpError(
+            "read barrier requires distinct actual readers of "
+            "one actual storage root");
+    // The completion witness is real executable structure, never a bare root
+    // or an integer identity. For a partition join all leaves must be readers;
+    // for fission an actual stage output supplies the scheduling anchor.
+    std::function<LogicalResult(Value)> anchor =
+        [&](Value state) -> LogicalResult {
+      state = stripTaskflowMemrefCasts(state);
+      if (auto join = state.getDefiningOp<TaskflowJoinOp>()) {
+        if (failed(verifyJoinCoverage(join, active)))
+          return failure();
+        for (Value child : join.getTileStates())
+          if (failed(anchor(child)))
+            return failure();
+        return success();
+      }
+      auto task = state.getDefiningOp<TaskflowTaskOp>();
+      return success(task && readers.contains(task.getOperation()) &&
+                     llvm::is_contained(task.getDoneWrites(), state));
+    };
+    DenseSet<Value> baseVisited, rootVisited;
+    auto base = resolveTaskflowStorageRoot(barrier.getBaseState(), baseVisited);
+    auto root =
+        resolveTaskflowStorageRoot(barrier.getOriginalRoot(), rootVisited);
+    if (barrier.getJoined().getType() != barrier.getBaseState().getType() ||
+        failed(base) || failed(root) || *base != *root ||
+        failed(anchor(barrier.getWriteCompletion())))
+      return barrier.emitOpError("read barrier has an invalid storage root or "
+                                 "executable completion anchor");
+    return success();
+  }
+  return barrier.emitOpError("requires a public read-completion barrier");
+}
+} // namespace
+
 LogicalResult TaskflowReadCompletionJoinOp::verify() {
+  // Public barriers assert only the conjunction of their real input tokens.
+  // Completeness relative to a rewritten source is checked by source replay;
+  // no replica id/count metadata is accepted as that proof.
+  if ((*this)->hasAttr("orbit.read_completion.kind")) {
+    DenseSet<Operation *> active;
+    return verifyReadBarrier(*this, active);
+  }
   if (getTileStates().size() < 2)
     return emitOpError("requires every state from at least two replicas");
   auto baseType = dyn_cast<MemRefType>(getBaseState().getType());

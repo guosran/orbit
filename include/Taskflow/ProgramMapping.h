@@ -5,6 +5,7 @@
 #include "Taskflow/StaticMapping.h"
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -22,6 +23,20 @@ bool parseProgramDataPolicy(llvm::StringRef, ProgramDataPolicy &,
 struct MappingRegion {
   size_t storage = 0;
   std::vector<int64_t> offsets, sizes;
+};
+// Disjoint selectors override the default import lifetime for a source region
+// and physical memory. Empty offsets/sizes select the full storage; an empty
+// memory selects all memories. Partial intersections with region atoms reject.
+struct ProgramDataRetentionChoice {
+  size_t storage = 0;
+  std::string memory;
+  std::vector<int64_t> offsets, sizes;
+  ProgramDataPolicy policy = ProgramDataPolicy::PhaseLocal;
+  bool operator==(const ProgramDataRetentionChoice &o) const {
+    return storage == o.storage && memory == o.memory && offsets == o.offsets &&
+           sizes == o.sizes && policy == o.policy;
+  }
+  bool operator!=(const ProgramDataRetentionChoice &o) const { return !(*this == o); }
 };
 struct MappingAllocation {
   size_t storage = 0;
@@ -93,6 +108,25 @@ struct MappingTaskPlacement {
 // Applies to every exact cell read by consumerTask at targetMemory. An empty
 // path is an explicit local-copy selection and requires equal endpoints.
 // Output export uses consumerTask == source task count (the boundary consumer).
+struct ProgramGraph;
+// Build the authoritative whole-source graph on concrete physical resources.
+// Source choices must already be canonicalized on the caller-owned source.
+// Without native choices, exact whole-source access cells must fit selected
+// memories. Native choices instead generate real tile instances, source scopes
+// and reusable copy slots before projecting that complete ledger.
+// Revalidate source independent-replica obligations against actual target
+// owners, including all sequential stages of each instance.
+bool checkProgramReplicaPlacements(const GenericAnalysis &,
+                                   const StaticConfig &,
+                                   llvm::ArrayRef<MappingTaskPlacement>,
+                                   std::string &error);
+bool buildPhysicalProgramGraph(const GenericAnalysis &, const StaticConfig &,
+                               llvm::ArrayRef<MappingTaskPlacement>,
+                               ProgramGraph &, std::string &error);
+bool buildPhysicalProgramGraph(const GenericAnalysis &, const StaticConfig &,
+                               llvm::ArrayRef<MappingTaskPlacement>,
+                               const llvm::json::Value &mappingConfig,
+                               ProgramGraph &, std::string &error);
 struct ProgramTransferChoice {
   size_t storage = 0, consumerTask = 0;
   std::string targetMemory, sourceMemory;
@@ -100,6 +134,7 @@ struct ProgramTransferChoice {
 };
 struct ProgramDataOrganizationChoice {
   ProgramDataPolicy policy = ProgramDataPolicy::PhaseLocal;
+  std::vector<ProgramDataRetentionChoice> retentionChoices;
   std::vector<MappingTaskPlacement> placements;
   std::vector<ProgramTransferChoice> transferChoices;
   std::vector<MappingComputeEstimate> computeEstimates;
@@ -196,6 +231,7 @@ struct ProgramGraph {
   std::vector<MappingCopy> copies;
   std::vector<MappingEvent> events;
   ProgramDataPolicy dataPolicy = ProgramDataPolicy::PhaseLocal;
+  std::vector<ProgramDataRetentionChoice> retentionChoices;
   std::string bodyFingerprint;
   std::vector<MappingDataEdge> dataEdges;
   std::vector<MappingOrderEdge> orderEdges;
@@ -211,6 +247,77 @@ struct ProgramGraph {
   std::shared_ptr<const ProgramOperatorSelection> operatorSelection;
   std::shared_ptr<const ProgramOperatorMapping> operatorMapping;
 };
+// Runtime-bound invocations reuse the same checked source/event/copy model.
+// A provider resolves the actual source bounds for each iteration before graph
+// validation; an unresolved symbolic trip count is never priced as finite work.
+struct ProgramInvocationRange {
+  int64_t lower = 0, upper = 0, step = 1;
+  // An exploration/materialization budget, never part of the legal trip-count
+  // domain. Zero requests no expansion; exhaustion is not infeasibility.
+  uint64_t materializationBudget = 0;
+};
+struct ProgramPersistentState {
+  std::string id, inputStorage, outputStorage, memory;
+};
+struct ProgramInvocationStep {
+  int64_t iteration = 0;
+  ProgramGraph graph;
+};
+struct ProgramStateHandoff {
+  size_t state = 0, producerInvocation = 0, consumerInvocation = 0;
+  size_t producerCopy = 0, consumerCopy = 0;
+  // Equal keys bind the actual allocation across call boundaries. References
+  // point into existing graphs; this is not another logical version ledger.
+  std::string allocationKey;
+  // Logical intersection of the existing producer and consumer copy regions.
+  // Region partitions may change while the full backing allocation stays fixed.
+  MappingRegion region;
+};
+struct ProgramInvocationSequence {
+  ProgramInvocationRange range;
+  std::vector<ProgramPersistentState> states;
+  std::vector<ProgramInvocationStep> steps;
+  std::vector<ProgramStateHandoff> handoffs;
+  // Calls execute in range order. Their checked graph schedules retain all
+  // internal resource/copy/launch costs. Unknown call durations remain unknown.
+  std::optional<double> estimatedMakespanMs;
+  std::map<std::string, int64_t> peakMemoryBytes;
+};
+using ProgramInvocationProvider =
+    std::function<bool(int64_t, ProgramGraph &, std::string &)>;
+bool buildProgramInvocationSequence(const ProgramInvocationRange &,
+                                    llvm::ArrayRef<ProgramPersistentState>,
+                                    const ProgramInvocationProvider &,
+                                    ProgramInvocationSequence &,
+                                    std::string &error);
+bool checkProgramInvocationSequence(const ProgramInvocationSequence &,
+                                    std::string &error);
+// Runtime adapters must apply the supplied physical handoffs before executing
+// the already checked graph. Its copy and launch events remain authoritative.
+using ProgramInvocationExecutor =
+    std::function<bool(size_t, int64_t, const ProgramGraph &,
+                       llvm::ArrayRef<ProgramStateHandoff>, std::string &)>;
+bool executeProgramInvocationSequence(const ProgramInvocationSequence &,
+                                      const ProgramInvocationExecutor &,
+                                      std::string &error);
+llvm::json::Value
+serializeProgramInvocationSequence(const ProgramInvocationSequence &);
+
+// Reorder only an unbound graph, preserving all source/copy/control references.
+bool reorderProgramGraphEvents(ProgramGraph &, llvm::ArrayRef<size_t>,
+                               std::string &error);
+struct ProgramInvocationWave {
+  size_t beginEvent = 0, endEvent = 0;
+};
+// Separate executable configurations run serially with one invocation each.
+// Existing host BO versions persist; sync inputs once before the first call
+// and outputs once after the last, without restaging private intermediates.
+bool bindProgramInvocationWaves(ProgramGraph &,
+                                llvm::ArrayRef<ProgramInvocationWave>,
+                                llvm::StringRef submissionResource,
+                                llvm::StringRef endpointMemory,
+                                std::string &error);
+bool checkProgramInvocationWaves(const ProgramGraph &, std::string &error);
 using ProgramCommunicationPlan = ProgramGraph;
 struct GenericAnalysis;
 struct GenericMappingPlan;

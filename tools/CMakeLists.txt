@@ -1,4 +1,3 @@
 add_subdirectory(taskflow-opt)
-if(ORBIT_ENABLE_NEURA)
-  add_subdirectory(mlir-amoeba-opt)
-endif()
+add_subdirectory(orbit-layout-search)
+add_subdirectory(orbit-graph-search)

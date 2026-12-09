@@ -16,7 +16,7 @@ def main():
     parser.add_argument('--execution',type=Path,required=True)
     parser.add_argument('--whole-source-id',required=True)
     args=parser.parse_args()
-    spec=importlib.util.spec_from_file_location('fit_r19_test_backend',Path(__file__).with_name('fit-r19-catalogue.py'))
+    spec=importlib.util.spec_from_file_location('fit_r19_test_backend',Path(__file__).with_name('fit-r19-catalogue-v2.py'))
     fit=importlib.util.module_from_spec(spec);spec.loader.exec_module(fit)
     contract=fit.load(args.execution/'contract.json')
     row=json.loads((args.execution/'measurements.jsonl').read_text().splitlines()[0])

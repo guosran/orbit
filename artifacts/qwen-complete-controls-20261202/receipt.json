@@ -1,0 +1,26 @@
+{
+  "schema": "orbit.qwen-complete-controls-archive-receipt.v1",
+  "status": "verified",
+  "archive": {
+    "path": "/home/shiran/project/orbit/artifacts/qwen-complete-controls-20261202/complete-output.tar.gz",
+    "bytes": 37395055,
+    "sha256": "17ca3a8f2cd1f7e9f29377aa2ffcce55ebd32fc26517c088736a3bbd183b93f1"
+  },
+  "files": 3453,
+  "npy_files": 3285,
+  "metadata_files": 168,
+  "unique_regular_content_files": 739,
+  "hardlink_members": 2714,
+  "decoded_members_verified": 3454,
+  "all_NPY_original_expected_SHA_verified": true,
+  "archive_decoded_SHA_verified": true,
+  "all_original_files_rechecked_unchanged": true,
+  "root_initial_free_bytes": 252825600,
+  "archive_write_cap_bytes": 144907178,
+  "root_free_bytes_after": 215375872,
+  "required_root_reserve_bytes": 104857600,
+  "wall_seconds": 3.620968191884458,
+  "original_outputs_deleted": false,
+  "final_root_free_bytes_after_manifest_and_verifier": 212283392,
+  "standalone_verifier_passed": true
+}

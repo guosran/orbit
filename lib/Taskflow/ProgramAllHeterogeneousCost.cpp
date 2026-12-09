@@ -164,7 +164,7 @@ bool quantities(const ProgramAllHeterogeneousRegion &region,
     // output BOs; this conservative policy is part of the calibration identity.
     if (!binding.orderOnly)
       features["to_device_bytes"] += bytes;
-    if (binding.role == "output")
+    if (isOutputStorageRole(binding.role))
       features["from_device_bytes"] += bytes;
   }
   if (runtimeRegion) {
@@ -202,7 +202,8 @@ bool quantities(const ProgramAllHeterogeneousRegion &region,
         features["abi_bytes"] += bytes;
         if (!binding->getBoolean("order_only").value_or(false))
           features["to_device_bytes"] += bytes;
-        if (binding->getString("role") == "output")
+        auto role = binding->getString("role");
+        if (role && isOutputStorageRole(*role))
           features["from_device_bytes"] += bytes;
       }
     }
@@ -240,8 +241,9 @@ orbit::taskflow::heterogeneousCostSourceFamily(mlir::ModuleOp source) {
   for (const char *attribute :
        {"orbit.air_tile_sizes", "orbit.mapping", "orbit.implementation",
         "orbit.vector_lanes", "orbit.parent_implementation",
-        "orbit.task_implementations", "orbit.generated_initializer_tasks",
-        "orbit.program_partition_extent", "orbit.plan"})
+        "orbit.task_implementations", "orbit.task_tiles",
+        "orbit.generated_initializer_tasks", "orbit.program_partition_extent",
+        "orbit.plan"})
     normalized->getOperation()->removeAttr(attribute);
   normalized->walk([&](mlir::Operation *operation) {
     operation->removeAttr("orbit.search_origin");
@@ -312,9 +314,9 @@ ProgramSearchEvaluation orbit::taskflow::evaluateProgramAllHeterogeneousCost(
     double bytes = (type.getElementTypeBitWidth() + 7) / 8;
     for (auto extent : storage.shape)
       bytes *= extent;
-    if (storage.role == "input")
+    if (isInputStorageRole(storage.role))
       application["input_bytes"] += bytes;
-    if (storage.role == "output")
+    if (isOutputStorageRole(storage.role))
       application["output_bytes"] += bytes;
   }
   if (const auto *runtimeRegions = manifest.getAsObject()->getArray("regions"))

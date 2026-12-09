@@ -258,7 +258,11 @@ def TaskflowHyperblockOp
     Represents the loop body computation as a hyperblock controlled by taskflow.counter operation.
     The hyperblock takes the counter indices as input to trigger its execution.
 
-    If the hyperblock has a return value, it must return the final value produced by the hyperblock (i.e., from the last iteration).
+    If the hyperblock has a return value, it returns the value from the last
+    executed iteration, independently of the recurrence next-state operands.
+    If the iteration domain is empty there is no last iteration and these
+    result values are undefined. Normalization may use poison only for that
+    no-body-execution initial state; it must never invent a recurrence seed.
 
     Example:
       %result = taskflow.hyperblock indices(%i : index), iter_args(%init_val : i32) {

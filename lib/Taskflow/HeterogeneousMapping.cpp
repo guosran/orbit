@@ -2,6 +2,7 @@
 #include "Taskflow/GenericMapping.h"
 #include "Taskflow/NativeTransforms.h"
 #include "Taskflow/ProgramMatrixImplementation.h"
+#include "Taskflow/TaskTiling.h"
 #include "TaskflowDialect/TaskflowOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -162,9 +163,9 @@ bool build(const GenericAnalysis &source,
                                          : "direct-air-hostcall"});
   }
   for (const auto &storage : source.storages) {
-    if (storage.role == "input")
+    if (isInputStorageRole(storage.role))
       target.assumptions.initialLocations[storage.id] = "system.shared";
-    if (storage.role == "output")
+    if (isOutputStorageRole(storage.role))
       target.assumptions.outputLocations[storage.id] = "system.shared";
   }
   if (!planProgramDataOrganization(source, target, choice, plan.graph, error))
@@ -268,7 +269,8 @@ bool build(const GenericAnalysis &source,
         const auto &version = graph.versions[copy.version];
         size_t storage = graph.regions[version.region].storage;
         written.insert(storage);
-        bool live = source.storages[storage].role == "output";
+        bool live = isOutputStorageRole(source.storages[storage].role) ||
+                    inputs.count(storage);
         for (auto user : copy.users)
           live |= eventRegion[user] != number;
         // Exports are owned by this region, while their host-copy users belong
@@ -292,10 +294,6 @@ bool build(const GenericAnalysis &source,
         }
       }
     }
-    for (auto storage : inputs)
-      if (written.count(storage))
-        return fail(error, "region has live-in/in-place writes; distinct "
-                           "noalias input/output ABI required");
     slice.inputStorages.assign(inputs.begin(), inputs.end());
     slice.outputStorages.assign(outputs.begin(), outputs.end());
     for (auto storage : written)
@@ -423,6 +421,17 @@ bool orbit::taskflow::materializeHeterogeneousRegion(
   if (!setNativeTaskImplementations(*output, projection.parentTasks.size(),
                                     local, error))
     return false;
+  std::vector<TaskTileChoice> parentTiles, childTiles;
+  if (!readTaskTileChoices(parent, source.tasks.size(), parentTiles, error))
+    return false;
+  if (slice.device == "npu")
+    for (size_t child = 0; child < projection.parentTasks.size(); ++child)
+      for (const auto &entry : parentTiles)
+        if (entry.task == projection.parentTasks[child])
+          childTiles.push_back({child, entry.sizes});
+  if (!setTaskTileChoices(*output, projection.parentTasks.size(), childTiles,
+                          error))
+    return false;
   std::vector<size_t> parentInitializers;
   if (!readNativeInitializerTasks(source, parentInitializers, error))
     return false;
@@ -437,8 +446,9 @@ bool orbit::taskflow::materializeHeterogeneousRegion(
         "orbit.generated_initializer_tasks",
         builder.getDenseI64ArrayAttr(childInitializers));
   std::vector<size_t> arguments = slice.inputStorages;
-  arguments.insert(arguments.end(), slice.outputStorages.begin(),
-                   slice.outputStorages.end());
+  for (auto storage : slice.outputStorages)
+    if (!llvm::is_contained(arguments, storage))
+      arguments.push_back(storage);
   const size_t payloadArguments = arguments.size();
   arguments.insert(arguments.end(), slice.orderOnlyStorages.begin(),
                    slice.orderOnlyStorages.end());
@@ -462,8 +472,11 @@ bool orbit::taskflow::materializeHeterogeneousRegion(
   for (size_t argument = 0; argument < arguments.size(); ++argument) {
     size_t storage = arguments[argument];
     const bool orderOnly = argument >= payloadArguments;
-    std::string role =
-        orderOnly || argument < slice.inputStorages.size() ? "input" : "output";
+    bool input = llvm::is_contained(slice.inputStorages, storage);
+    bool output = llvm::is_contained(slice.outputStorages, storage);
+    std::string role = orderOnly || !output ? "input"
+                       : input              ? "state"
+                                            : "output";
     if (orderOnly)
       function.setArgAttr(argument, "orbit.order_only", builder.getUnitAttr());
     function.setArgAttr(argument, "orbit.role", builder.getStringAttr(role));
@@ -475,19 +488,24 @@ bool orbit::taskflow::materializeHeterogeneousRegion(
     binding.childArgument = argument;
     binding.role = role;
     binding.orderOnly = orderOnly;
-    const auto &copies =
-        role == "input" ? region.inputCopies : region.outputCopies;
-    for (auto copy : copies)
-      if (!orderOnly &&
-          plan.graph
-                  .regions[plan.graph.versions[plan.graph.copies[copy].version]
-                               .region]
-                  .storage == storage) {
-        if (role == "input")
-          binding.inputCopy = copy;
-        else
-          binding.outputCopy = copy;
-      }
+    auto bindCopies = [&](const auto &copies, bool input) {
+      for (auto copy : copies)
+        if (!orderOnly &&
+            plan.graph
+                    .regions[plan.graph
+                                 .versions[plan.graph.copies[copy].version]
+                                 .region]
+                    .storage == storage) {
+          if (input)
+            binding.inputCopy = copy;
+          else
+            binding.outputCopy = copy;
+        }
+    };
+    if (isInputStorageRole(role))
+      bindCopies(region.inputCopies, true);
+    if (isOutputStorageRole(role))
+      bindCopies(region.outputCopies, false);
     projection.arguments.push_back(binding);
   }
   for (auto storage : slice.internalStorages) {
@@ -616,9 +634,10 @@ static bool bindProjection(const HeterogeneousMappingPlan &plan,
           return fail(error, "order-only ABI has a payload transfer");
       continue;
     }
-    const auto &locations =
-        argument.role == "input" ? child.inputLocations : child.outputLocations;
-    if (!locations.count(argument.childStorage))
+    if ((isInputStorageRole(argument.role) &&
+         !child.inputLocations.count(argument.childStorage)) ||
+        (isOutputStorageRole(argument.role) &&
+         !child.outputLocations.count(argument.childStorage)))
       return fail(error,
                   "child graph lacks declared ABI boundary availability");
   }

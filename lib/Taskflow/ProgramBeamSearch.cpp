@@ -50,6 +50,8 @@ validateDomainStructure(const ProgramSearchSpace &space, std::string &error,
     error = message;
     return DomainValidation::Invalid;
   };
+  if (!space.activations.empty())
+    return invalid("Activation constraints require joint program search");
   auto interrupted = [&](const char *message) {
     if (!stopRequested || !stopRequested())
       return false;

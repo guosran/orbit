@@ -1,0 +1,116 @@
+{
+  "bound_extension_sources": [
+    {
+      "bytes": 14924,
+      "path": "/home/shiran/project/orbit/experimental/native-packed-layout/backend.py",
+      "sha256": "54452fc0f244c2202702a4e00ce9aa46ca38572f74af465ed4229b2ced9f60f1"
+    },
+    {
+      "bytes": 4824,
+      "path": "/home/shiran/project/orbit/experimental/native-packed-layout/compile_driver.py",
+      "sha256": "f0875330d7cde4bafc3f6696357d70fba21e670cd511d4772ea6f1050e1b455e"
+    },
+    {
+      "bytes": 6594,
+      "path": "/home/shiran/project/orbit/experimental/native-packed-layout/runtime.py",
+      "sha256": "266fdc900ccbde4bd69918e86f42ebf7c86d8886aa3004bef0e0c8d8619005e2"
+    },
+    {
+      "bytes": 8045,
+      "path": "/home/shiran/project/orbit/experimental/native-packed-layout/test_backend.py",
+      "sha256": "a4330d7f197dabaf672dbed64832530254150a121dc67982c3ec64ddf1dd7548"
+    },
+    {
+      "bytes": 4018,
+      "path": "/home/shiran/project/orbit/experimental/native-packed-layout/test_runtime.py",
+      "sha256": "1508dd79f270c42d394da8164bdd283f33e14289da3b41df1372a706d31c3081"
+    }
+  ],
+  "compiled": false,
+  "device_executed": false,
+  "full_shape_proof": false,
+  "independent_small_tests": {
+    "backend": 4,
+    "no_compile": true,
+    "no_device": true,
+    "passed": true,
+    "runtime": 3
+  },
+  "inspection": [
+    {
+      "B_shape": [
+        768,
+        3072
+      ],
+      "B_walks": 25,
+      "address_proof_performed": false,
+      "arithmetic_objects": [
+        {
+          "bytes": 20272,
+          "path": "/dev/shm/orbit-common-native-shared-cache-v1/83f92b94fe014abf5e034e7a2df8dff8b1c1686c39fe3d839de8c2191dc3fd83/matmul_bf16_f32_340fe7ae.o",
+          "sha256": "d82efecdb0805393e9a3560e9d5be5e1e56b6373ddc83455ed4896acf4dce89d"
+        },
+        {
+          "bytes": 7672,
+          "path": "/dev/shm/orbit-common-native-shared-cache-v1/83f92b94fe014abf5e034e7a2df8dff8b1c1686c39fe3d839de8c2191dc3fd83/zero_9997d9e4.o",
+          "sha256": "c2cba56c31787f91cb9d59affe5bffb70a4d6378a14a1a92014603cf151b597c"
+        }
+      ],
+      "candidate": {
+        "l1_m": 8,
+        "l1_n": 16,
+        "l2_k": 512,
+        "replica_m": 1,
+        "replica_n": 1,
+        "right_layout": "column-major"
+      },
+      "geometry": [
+        196,
+        768,
+        3072,
+        200,
+        768,
+        3072,
+        8,
+        16
+      ],
+      "llvm": [
+        {
+          "bytes": 51330,
+          "path": "/dev/shm/orbit-common-native-shared-cache-v1/83f92b94fe014abf5e034e7a2df8dff8b1c1686c39fe3d839de8c2191dc3fd83/matmul_bf16_f32_340fe7ae.ll",
+          "sha256": "fbd75495e717bf772a52b8f44794d22c6c324b30ce11e09b7bbfd5b61b4ec765"
+        },
+        {
+          "bytes": 9565,
+          "path": "/dev/shm/orbit-common-native-shared-cache-v1/83f92b94fe014abf5e034e7a2df8dff8b1c1686c39fe3d839de8c2191dc3fd83/zero_9997d9e4.ll",
+          "sha256": "fb62ae7d296d137fc5df8b8fa7a37c42ababeed641a643755fda59599189b9ba"
+        }
+      ],
+      "packing_performed": false,
+      "proof": {
+        "bytes": 344127,
+        "path": "/dev/shm/orbit-common-native-shared-cache-v1/83f92b94fe014abf5e034e7a2df8dff8b1c1686c39fe3d839de8c2191dc3fd83/precision-proof.json",
+        "sha256": "a47328bd7d4d7707e8346706c0befd05b1b037033e540e46debed780dc8177d6"
+      },
+      "source_identity": "c5f3afbaca249513382ba77a8fc4840b39327ea41ff305324a7bcf2b52f9ddcb",
+      "supported": true
+    },
+    {
+      "address_proof_performed": false,
+      "packing_performed": false,
+      "proof": {
+        "bytes": 344123,
+        "path": "/dev/shm/orbit-common-native-shared-cache-v1/c3895141f2d0a765c8ef84cdcc4d88cc2b8daa688487f1aaecae9668cf98b229/precision-proof.json",
+        "sha256": "d84b7e63aef6432894505a74e58b15a108c6c72058786cdc5bc93027b62205b5"
+      },
+      "reason": "unsupported domain: whole-array SSA/runtime DMA needs separate constant/scoped lowering",
+      "supported": false
+    }
+  ],
+  "schema": "orbit.native-packed-static-inspection.v1",
+  "test_scope": "tiny CPU address/packing/upload-binding/F32 product grouping; dispatch mocked, no NPU",
+  "tests": [
+    "test_backend.py: 4 passed",
+    "test_runtime.py: 3 passed"
+  ]
+}

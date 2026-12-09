@@ -11,6 +11,7 @@
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
 #include <functional>
+#include <limits>
 #include <map>
 #include <set>
 using namespace mlir;
@@ -35,7 +36,7 @@ bool named(Operation *op, StringRef name) {
 }
 int64_t integer(Operation *op, StringRef key, int64_t fallback = -1) {
   auto attr = field<IntegerAttr>(op, key);
-  return attr ? attr.getInt() : fallback;
+  return attr && attr.getValue().getBitWidth() <= 64 ? attr.getInt() : fallback;
 }
 Value root(Value v) {
   while (auto *op = v.getDefiningOp()) {
@@ -195,6 +196,65 @@ bool orbit::taskflow::checkGenericAIEImplementation(
     if (cores != 1 || !runtime)
       return reject("requires one actual core and bound runtime sequence per "
                     "configuration");
+    // Syntactic walks below describe executed work only for this unconditional
+    // CFG. In particular, a view/access under scf.if need not execute at all.
+    if (core->getNumRegions() != 1 || core->getRegion(0).empty())
+      return reject("unsupported actual core control flow");
+    auto &coreRegion = core->getRegion(0);
+    if (!llvm::hasSingleElement(coreRegion)) {
+      if (std::distance(coreRegion.begin(), coreRegion.end()) != 2)
+        return reject("unsupported actual core control flow");
+      auto &entry = coreRegion.front();
+      auto &cycle = *std::next(coreRegion.begin());
+      auto *jump = entry.getTerminator(), *back = cycle.getTerminator();
+      if (!named(jump, "cf.br") || !named(back, "cf.br") ||
+          jump->getNumSuccessors() != 1 || back->getNumSuccessors() != 1 ||
+          jump->getSuccessor(0) != &cycle || back->getSuccessor(0) != &cycle ||
+          jump->getNumOperands() || back->getNumOperands() ||
+          entry.getNumArguments() || cycle.getNumArguments())
+        return reject("actual core requires an unconditional invocation loop");
+      for (auto &op : entry)
+        if (&op != jump && !isa<arith::ConstantOp>(op))
+          return reject("actual core entry must contain only constants");
+    }
+    bool unsupportedControl = false;
+    core->walk([&](Operation *op) {
+      if (op == core)
+        return;
+      if (auto loop = dyn_cast<scf::ForOp>(op)) {
+        auto lower =
+            loop.getLowerBound().getDefiningOp<arith::ConstantIndexOp>();
+        auto upper =
+            loop.getUpperBound().getDefiningOp<arith::ConstantIndexOp>();
+        auto step = loop.getStep().getDefiningOp<arith::ConstantIndexOp>();
+        if (!lower || !upper || !step || step.value() <= 0 ||
+            upper.value() <= lower.value() || loop.getNumResults() ||
+            loop.getNumRegionIterArgs()) {
+          unsupportedControl = true;
+          return;
+        }
+        uint64_t distance = uint64_t(upper.value()) - uint64_t(lower.value());
+        uint64_t trips =
+            distance / step.value() + (distance % step.value() != 0);
+        unsupportedControl |= trips > 1000000;
+        return;
+      }
+      auto name = op->getName().getStringRef();
+      bool branch = named(op, "cf.br") && op->getParentOp() == core;
+      bool yield = isa<scf::YieldOp>(op) && isa<scf::ForOp>(op->getParentOp());
+      bool end = named(op, "aie.end") && op->getParentOp() == core &&
+                 llvm::hasSingleElement(coreRegion) &&
+                 op == coreRegion.front().getTerminator();
+      bool scalar = name.starts_with("arith.") || name.starts_with("math.") ||
+                    isa<memref::LoadOp, memref::StoreOp,
+                        memref::ReinterpretCastOp, memref::CastOp>(op) ||
+                    named(op, "aie.use_lock");
+      if ((!branch && !yield && !end && !scalar) || op->getNumRegions() ||
+          (!branch && op->getNumSuccessors()))
+        unsupportedControl = true;
+    });
+    if (unsupportedControl)
+      return reject("unsupported actual core control flow");
     std::map<size_t, std::map<size_t, Value>> phaseBuffers;
     std::map<size_t, std::set<size_t>> actualReads, actualWrites;
     std::map<size_t, Value> storageBuffers;
@@ -400,8 +460,12 @@ bool orbit::taskflow::checkGenericAIEImplementation(
         auto step = loop.getStep().getDefiningOp<arith::ConstantIndexOp>();
         if (!lower || !upper || !step || step.value() <= 0)
           return reject("dynamic/unproved repeated core block count");
-        actualBlocks *=
-            (upper.value() - lower.value() + step.value() - 1) / step.value();
+        uint64_t distance = uint64_t(upper.value()) - uint64_t(lower.value());
+        uint64_t trips =
+            distance / step.value() + (distance % step.value() != 0);
+        if (trips > uint64_t(1000000 / actualBlocks))
+          return reject("actual repeated core block count exceeds bound");
+        actualBlocks *= trips;
       }
     if (actualBlocks != int64_t((group.endPhase - begin) / width))
       return reject(
@@ -465,10 +529,29 @@ bool orbit::taskflow::checkGenericAIEImplementation(
       if (!op->getName().getStringRef().starts_with("arith.") &&
           !op->getName().getStringRef().starts_with("math."))
         return unsupportedExpression("unsupported-expression");
-      std::string result = op->getName().getStringRef().str() + "(";
+      if (op->getNumResults() != 1 || op->getNumRegions() ||
+          op->getNumSuccessors())
+        return unsupportedExpression("unsupported-arithmetic-shape");
+      std::string result;
+      llvm::raw_string_ostream os(result);
+      os << op->getName().getStringRef() << "[" << value.getType() << "](";
+      // Registered arithmetic stores inherent fields in properties, whereas
+      // generic IR may carry them as attributes. Normalize both forms without
+      // treating lowering's source-identity annotations as numerical semantics.
+      NamedAttrList attributes;
+      for (auto attr : op->getAttrs())
+        if (!attr.getName().strref().starts_with("orbit."))
+          attributes.set(attr.getName(), attr.getValue());
+      if (auto properties =
+              dyn_cast_or_null<DictionaryAttr>(op->getPropertiesAsAttribute()))
+        for (auto attr : properties)
+          if (!attr.getName().strref().starts_with("orbit."))
+            attributes.set(attr.getName(), attr.getValue());
+      os << attributes.getDictionary(op->getContext()) << ";";
       for (auto operand : op->getOperands())
-        result += self(operand, task, self, depth + 1) + ",";
-      return result + ")";
+        os << self(operand, task, self, depth + 1) << ",";
+      os << ")";
+      return result;
     };
     std::map<size_t, std::multiset<std::pair<size_t, std::string>>>
         expectedExpressions, actualExpressions;
@@ -797,6 +880,36 @@ bool orbit::taskflow::checkGenericAIEImplementation(
         bad = true;
         return;
       }
+      // Generic unregistered AIE syntax does not run the target dialect's
+      // verifier. Bound every address before expanding coverage, including
+      // forged strides that would otherwise overflow signed arithmetic.
+      auto type = cast<MemRefType>(a.storages[si].root.getType());
+      int64_t elements = 1, last = offset;
+      for (int64_t dim : type.getShape()) {
+        if (dim <= 0 || elements > std::numeric_limits<int64_t>::max() / dim) {
+          bad = true;
+          return;
+        }
+        elements *= dim;
+      }
+      if (offset < 0) {
+        bad = true;
+        return;
+      }
+      for (size_t d = 0; d < sizes.size(); ++d) {
+        if (strides[d] < 0 ||
+            (sizes[d] > 1 &&
+             strides[d] > (std::numeric_limits<int64_t>::max() - last) /
+                              (sizes[d] - 1))) {
+          bad = true;
+          return;
+        }
+        last += (sizes[d] - 1) * strides[d];
+      }
+      if (last >= elements) {
+        bad = true;
+        return;
+      }
       std::function<void(size_t, int64_t)> visit = [&](size_t d,
                                                        int64_t address) {
         if (d == sizes.size()) {
@@ -827,9 +940,11 @@ bool orbit::taskflow::checkGenericAIEImplementation(
     std::map<size_t, int64_t> runtimeElements;
     std::set<Value, ValueLess> started, awaited;
     std::map<Value, size_t, ValueLess> configuredStorage;
+    std::map<Value, bool, ValueLess> configuredInput;
     size_t starts = 0, awaits = 0, lastStart = 0, firstAwait = SIZE_MAX,
            runtimePosition = 0;
     std::map<std::string, size_t> shimStreams;
+    std::map<std::string, bool> shimInputs;
     device->walk([&](Operation *allocation) {
       if (!named(allocation, "aie.shim_dma_allocation"))
         return;
@@ -863,6 +978,7 @@ bool orbit::taskflow::checkGenericAIEImplementation(
       });
       if (matches != 1 || !shimStreams.emplace(symbol.str(), storage).second)
         bad = true;
+      shimInputs[symbol.str()] = incoming;
     });
     if (bad)
       return reject(
@@ -887,21 +1003,74 @@ bool orbit::taskflow::checkGenericAIEImplementation(
           bad = true;
           return;
         }
-        runtimeElements[si] += length;
-        auto sizes = field<DenseI64ArrayAttr>(op, "static_sizes"),
-             strides = field<DenseI64ArrayAttr>(op, "static_strides");
-        if (sizes && strides)
-          cover(si, sizes.asArrayRef(), strides.asArrayRef(),
-                integer(op, "static_offset"), runtimeCoverage);
-        else
-          cover(si, ArrayRef<int64_t>{length}, ArrayRef<int64_t>{1},
-                integer(op, "static_offset"), runtimeCoverage);
         Operation *configure = op->getParentOp();
         if (!named(configure, "aiex.dma_configure_task_for") ||
-            configure->getNumResults() != 1) {
+            configure->getNumResults() != 1 || configure->getNumOperands()) {
           bad = true;
           return;
         }
+        Attribute rawRepeat = field<Attribute>(configure, "repeat_count");
+        auto repeatAttr = dyn_cast_or_null<IntegerAttr>(rawRepeat);
+        if (rawRepeat &&
+            (!repeatAttr || repeatAttr.getValue().getBitWidth() > 64)) {
+          bad = true;
+          return;
+        }
+        int64_t repeat = repeatAttr ? repeatAttr.getInt() : 0;
+        if (repeat < 0 || repeat == std::numeric_limits<int64_t>::max() ||
+            length > std::numeric_limits<int64_t>::max() / (repeat + 1)) {
+          bad = true;
+          return;
+        }
+        int64_t total = length * (repeat + 1);
+        auto sizes = field<DenseI64ArrayAttr>(op, "static_sizes"),
+             strides = field<DenseI64ArrayAttr>(op, "static_strides");
+        if (bool(sizes) != bool(strides)) {
+          bad = true;
+          return;
+        }
+        if (sizes && strides) {
+          // AIEX queues execute repeat_count + 1 runs. For the static
+          // four-dimensional AIR descriptor, the outer dimension describes
+          // those runs; static_len counts only the inner three dimensions.
+          // Authenticate both representations before using either as proof.
+          int64_t inner = 1;
+          if (sizes.size() == 0 || sizes.size() > 4 ||
+              sizes.size() != strides.size() ||
+              (sizes.size() == 4 ? sizes[0] != repeat + 1 : repeat != 0)) {
+            bad = true;
+            return;
+          }
+          for (int64_t size :
+               sizes.asArrayRef().drop_front(sizes.size() == 4)) {
+            if (size <= 0 ||
+                inner > std::numeric_limits<int64_t>::max() / size) {
+              bad = true;
+              return;
+            }
+            inner *= size;
+          }
+          if (inner != length) {
+            bad = true;
+            return;
+          }
+          cover(si, sizes.asArrayRef(), strides.asArrayRef(),
+                integer(op, "static_offset"), runtimeCoverage);
+        } else {
+          // Repetition without an explicit outer-address dimension is outside
+          // this checker's static rectangular transfer contract.
+          if (repeat != 0) {
+            bad = true;
+            return;
+          }
+          cover(si, ArrayRef<int64_t>{length}, ArrayRef<int64_t>{1},
+                integer(op, "static_offset"), runtimeCoverage);
+        }
+        if (runtimeElements[si] > std::numeric_limits<int64_t>::max() - total) {
+          bad = true;
+          return;
+        }
+        runtimeElements[si] += total;
         auto allocation = field<FlatSymbolRefAttr>(configure, "alloc");
         if (!allocation || !shimStreams.count(allocation.getValue().str()) ||
             shimStreams[allocation.getValue().str()] != si) {
@@ -909,11 +1078,13 @@ bool orbit::taskflow::checkGenericAIEImplementation(
           return;
         }
         configuredStorage[configure->getResult(0)] = si;
+        configuredInput[configure->getResult(0)] =
+            shimInputs[allocation.getValue().str()];
       }
       if (named(op, "aiex.dma_start_task")) {
         ++starts;
         lastStart = runtimePosition;
-        if (op->getNumOperands() != 1 ||
+        if (op->getNumOperands() != 1 || field<Attribute>(op, "repeat_count") ||
             !started.insert(op->getOperand(0)).second)
           bad = true;
       }
@@ -931,7 +1102,8 @@ bool orbit::taskflow::checkGenericAIEImplementation(
                     "boundary coverage");
     for (auto &[token, storage] : configuredStorage)
       if (!started.count(token) ||
-          (outputs.count(storage) != bool(awaited.count(token))))
+          ((outputs.count(storage) && !configuredInput[token]) !=
+           bool(awaited.count(token))))
         bad = true;
     if (bad)
       return reject("runtime starts/awaits do not cover the actual configured "

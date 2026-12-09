@@ -188,7 +188,8 @@ bool orbit::taskflow::lowerProgramGraphToAIR(
   for (const auto &placement : g.placements)
     if (placement.resourceCount != 1 ||
         (!placement.resourceShape.empty() &&
-         placement.resourceShape != std::vector<int64_t>{1}))
+         placement.resourceShape != std::vector<int64_t>{1} &&
+         placement.resourceShape != std::vector<int64_t>{1, 1}))
       return fail(e, "selected multi-resource count/shape is unsupported by "
                      "direct-core realization");
   // Installed AIR extraction changes repeated DMA FIFO order. No loop plan
@@ -200,6 +201,24 @@ bool orbit::taskflow::lowerProgramGraphToAIR(
   const ProgramGraphAIRLoopPlan *loops = nullptr;
   if (selection && !checkProgramGraphAIRSelection(g, *selection, e))
     return false;
+  bool certifiedHostWave = false;
+  if (selection) {
+    bool boundWaves = llvm::any_of(g.executionRegions, [](const auto &region) {
+      return region.implementation == "selected-physical-configuration";
+    });
+    if (boundWaves) {
+      if (!checkProgramInvocationWaves(g, e))
+        return false;
+      certifiedHostWave =
+          llvm::any_of(g.executionRegions, [&](const auto &region) {
+            return region.beginEvent == selection->begin &&
+                   region.endEvent == selection->end;
+          });
+      if (!certifiedHostWave)
+        return fail(
+            e, "selected range differs from its checked host invocation wave");
+    }
+  }
   std::map<std::string, Core> cores;
   std::vector<std::string> owner(g.events.size());
   // The physical backend assigns no source task, copy, route, or resource.
@@ -225,8 +244,10 @@ bool orbit::taskflow::lowerProgramGraphToAIR(
     c.memory = m->id;
     c.col = d->coordinates.at("column");
     c.row = d->coordinates.at("row");
-    if (c.col < 0 || c.col > 3 || c.row != 2)
-      return fail(e, "NPU2 physical coordinates outside direct-core subset");
+    // npu2's installed device contract has eight columns and four compute
+    // rows. The selected target graph still owns the exact coordinate binding.
+    if (c.col < 0 || c.col >= 8 || c.row < 2 || c.row >= 6)
+      return fail(e, "NPU2 physical coordinates outside device geometry");
     if (a.bytes < 1 || c.bytes > INT64_MAX - a.bytes)
       return fail(e, "static allocation bytes overflow");
     c.bytes += a.bytes;
@@ -236,8 +257,6 @@ bool orbit::taskflow::lowerProgramGraphToAIR(
     return fail(e, "loop realization requires one selected physical core");
   if (cores.empty())
     return fail(e, "no selected local compute core");
-  if (selection && cores.size() != 1)
-    return fail(e, "selected event ranges currently require one physical core");
   std::set<std::pair<int64_t, int64_t>> coordinates;
   for (auto &[id, c] : cores) {
     if (!coordinates.emplace(c.col, c.row).second)
@@ -250,7 +269,8 @@ bool orbit::taskflow::lowerProgramGraphToAIR(
   std::vector<const MappingTaskInstance *> instance(g.events.size(), nullptr);
   for (auto &i : g.instances) {
     if (i.resourceCount != 1 || (!i.resourceShape.empty() &&
-                                 i.resourceShape != std::vector<int64_t>{1}))
+                                 i.resourceShape != std::vector<int64_t>{1} &&
+                                 i.resourceShape != std::vector<int64_t>{1, 1}))
       return fail(e, "selected instance resource count/shape is unsupported by "
                      "direct-core realization");
     if (i.event >= instance.size() || instance[i.event])
@@ -312,10 +332,19 @@ bool orbit::taskflow::lowerProgramGraphToAIR(
     }
   }
   for (size_t ei = 0; ei < g.events.size(); ++ei)
-    for (auto pred : g.events[ei].dependencies)
-      if (pred >= ei || owner[pred] != owner[ei])
-        return fail(e, "cross-core dependencies require an explicit physical "
-                       "synchronization implementation");
+    for (auto pred : g.events[ei].dependencies) {
+      if (pred >= ei)
+        return fail(e, "physical events are not in dependency order");
+      // A source-bound configuration cut can carry only host-resident copies
+      // across invocations. The selection checker proved no local copy spans
+      // this boundary; its caller must execute the complete union serially.
+      bool active =
+          !selection || (ei >= selection->begin && ei < selection->end);
+      if (active && owner[pred] != owner[ei] &&
+          (!selection || !certifiedHostWave || pred >= selection->begin))
+        return fail(e, "cross-core dependency within one configuration lacks "
+                       "a physical synchronization implementation");
+    }
   for (size_t gi = 0; gi < g.executionGroups.size(); ++gi) {
     const auto &group = g.executionGroups[gi];
     auto it = cores.find(group.spatialOwner);
@@ -334,6 +363,19 @@ bool orbit::taskflow::lowerProgramGraphToAIR(
                                                 event >= selection->end;
                                        }),
                         core.events.end());
+  // A configuration cut preserves the full source graph proof, but must not
+  // instantiate idle cores from other waves. Otherwise those cores can start
+  // waiting on DMA streams that are deliberately absent in this invocation.
+  if (selection) {
+    for (auto it = cores.begin(); it != cores.end();) {
+      if (it->second.events.empty())
+        it = cores.erase(it);
+      else
+        ++it;
+    }
+  }
+  if (cores.empty())
+    return fail(e, "selected event range has no actual physical computation");
   auto *ctx = sourceFunction.getContext();
   ctx->loadDialect<memref::MemRefDialect, arith::ArithDialect,
                    func::FuncDialect, scf::SCFDialect>();
@@ -398,9 +440,10 @@ bool orbit::taskflow::lowerProgramGraphToAIR(
   for (auto &[id, c] : cores) {
     b.setInsertionPointToEnd(body(segment));
     auto localOne = b.create<arith::ConstantIndexOp>(loc, 1);
-    auto *herd =
-        hierarchy(b, "air.herd", "orbit_public_core_" + std::to_string(c.col),
-                  {localOne, localOne}, body(segment)->getArguments());
+    auto *herd = hierarchy(b, "air.herd",
+                           "orbit_public_core_" + std::to_string(c.col) + "_" +
+                               std::to_string(c.row),
+                           {localOne, localOne}, body(segment)->getArguments());
     herd->setAttr("x_loc", b.getI32IntegerAttr(c.col));
     herd->setAttr("y_loc", b.getI32IntegerAttr(c.row));
     herd->setAttr("orbit.spatial_owner", b.getStringAttr(id));
@@ -698,7 +741,7 @@ bool orbit::taskflow::lowerProgramGraphToAIR(
                                 {"dtype", s.dtype},
                                 {"shape", std::move(shape)}});
     abiIds.push_back(int64_t(st));
-    if (s.role == "output")
+    if (isOutputStorageRole(s.role))
       outputs.push_back(s.id);
   }
   manifest = j::Object{

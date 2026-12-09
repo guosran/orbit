@@ -1,5 +1,6 @@
 #include "TaskflowDialect/TaskflowPasses.h"
 
+#include "mlir/Dialect/Affine/Analysis/LoopAnalysis.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -188,6 +189,21 @@ static LogicalResult checkLoopBandSupported(AffineLoopBand &loop_band) {
 
     ArrayRef<affine::AffineForOp> inner_loops =
         ArrayRef<affine::AffineForOp>(loop_band).drop_front(i);
+
+    if (has_prologue_side_effect || has_epilogue_side_effect) {
+      for (affine::AffineForOp inner_loop : inner_loops) {
+        // Sinking an unconditional effect into a possibly empty loop loses
+        // the effect on its zero-trip path. First/last-iteration predicates
+        // only preserve it when every crossed loop is provably nonempty.
+        std::optional<uint64_t> trip_count =
+            affine::getConstantTripCount(inner_loop);
+        if (!trip_count || *trip_count == 0) {
+          llvm::errs() << "[LoopPerfection] Skipping unsupported loop band: "
+                          "sinking effects requires nonempty inner loops.\n";
+          return failure();
+        }
+      }
+    }
 
     if (has_prologue_side_effect) {
       for (affine::AffineForOp inner_loop : inner_loops) {

@@ -172,7 +172,7 @@ bool orbit::taskflow::collectMechanismFacts(
   };
   if (runtime.inputReset)
     for (auto storage : used)
-      if (graph.source.storages[storage].role == "input") {
+      if (isInputStorageRole(graph.source.storages[storage].role)) {
         auto item = hostcopy(storage, true);
         if (item.bytes < 0)
           return fail(error, "host input byte count overflow");
@@ -354,7 +354,7 @@ bool orbit::taskflow::collectMechanismFacts(
     MechanismItem acquisition;
     bool have = false, allMapped = true, allHost = true;
     for (auto storage : used)
-      if (graph.source.storages[storage].role == "output") {
+      if (isOutputStorageRole(graph.source.storages[storage].role)) {
         auto item = hostcopy(storage, false);
         if (item.bytes < 0)
           return fail(error, "host output byte count overflow");

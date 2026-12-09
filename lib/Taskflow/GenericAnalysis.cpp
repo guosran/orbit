@@ -167,7 +167,7 @@ bool orbit::taskflow::analyzeGenericProgram(ModuleOp module, GenericAnalysis &a,
     return fail(e, "generic analysis requires a single-block function");
   if (!fn->hasAttr("orbit.noalias"))
     return fail(e, "native interface requires orbit.noalias argument-storage "
-                   "contract; aliases/in-place IO unsupported");
+                   "contract; distinct arguments may not alias");
   if (auto b = fn->getAttrOfType<BoolAttr>("orbit.noalias")) {
     if (!b.getValue())
       return fail(e, "aliased interface unsupported");
@@ -179,9 +179,9 @@ bool orbit::taskflow::analyzeGenericProgram(ModuleOp module, GenericAnalysis &a,
     if (!t || !t.hasStaticShape() || !t.getLayout().isIdentity() ||
         t.getMemorySpaceAsInt() != 0)
       return fail(e, "static identity-layout host memref required");
-    if (role != "input" && role != "output" && role != "temporary")
-      return fail(e,
-                  "unsupported interface role (inout/alias rejected): " + role);
+    if (!isInputStorageRole(role) && !isOutputStorageRole(role) &&
+        role != "temporary")
+      return fail(e, "unsupported interface role: " + role);
     for (auto &s : a.storages)
       if (s.id == id)
         return fail(e, "duplicate storage name");
@@ -203,10 +203,11 @@ bool orbit::taskflow::analyzeGenericProgram(ModuleOp module, GenericAnalysis &a,
     auto role = fn.getArgAttrOfType<StringAttr>(i, "orbit.role");
     auto name = fn.getArgAttrOfType<StringAttr>(i, "orbit.name");
     if (!role)
-      return fail(e, "argument missing orbit.role=input/output");
-    if (role.getValue() != "input" && role.getValue() != "output")
+      return fail(e, "argument missing orbit.role=input/output/state");
+    if (!isInputStorageRole(role.getValue()) &&
+        !isOutputStorageRole(role.getValue()))
       return fail(
-          e, "native function argument role must be input/output (inout/alias "
+          e, "native function argument role must be input/output/state (alias "
              "rejected; temporary reserved for allocations): " +
                  role.str());
     if (!addStorage(arg, name ? name.str() : "arg" + std::to_string(i),
@@ -218,7 +219,7 @@ bool orbit::taskflow::analyzeGenericProgram(ModuleOp module, GenericAnalysis &a,
       a.storages.size());
   std::vector<std::vector<Operation *>> writers(a.storages.size());
   for (size_t i = 0; i < a.storages.size(); ++i)
-    if (a.storages[i].role == "input") {
+    if (isInputStorageRole(a.storages[i].role)) {
       std::vector<Interval> box;
       for (auto n : a.storages[i].shape)
         box.push_back({0, n});
@@ -232,6 +233,12 @@ bool orbit::taskflow::analyzeGenericProgram(ModuleOp module, GenericAnalysis &a,
     if (it != storage.end()) {
       s = it->second;
       return true;
+    }
+    if (auto cast = v.getDefiningOp<memref::CastOp>()) {
+      if (!memref::CastOp::areCastCompatible({cast.getSource().getType()},
+                                             {cast.getType()}))
+        return false;
+      return root(cast.getSource(), s);
     }
     if (auto c = v.getDefiningOp<mlir::taskflow::TaskflowChannelOp>())
       return root(c.getSource(), s);
@@ -270,7 +277,7 @@ bool orbit::taskflow::analyzeGenericProgram(ModuleOp module, GenericAnalysis &a,
       return;
     }
     if (isa<mlir::taskflow::TaskflowChannelOp, mlir::taskflow::TaskflowJoinOp,
-            mlir::taskflow::TaskflowReadCompletionJoinOp>(op))
+            mlir::taskflow::TaskflowReadCompletionJoinOp, memref::CastOp>(op))
       for (auto x : op->getOperands())
         deps(x, d);
   };
@@ -289,6 +296,13 @@ bool orbit::taskflow::analyzeGenericProgram(ModuleOp module, GenericAnalysis &a,
       if (op.getNumOperands())
         return fail(e, "return-valued/aliased interface unsupported; use "
                        "output arguments");
+      continue;
+    }
+    if (auto cast = dyn_cast<memref::CastOp>(op)) {
+      size_t storageIndex;
+      if (!root(cast.getResult(), storageIndex))
+        return fail(
+            e, "top-level memref.cast does not preserve a known static root");
       continue;
     }
     if (auto dealloc = dyn_cast<memref::DeallocOp>(op)) {
@@ -349,28 +363,45 @@ bool orbit::taskflow::analyzeGenericProgram(ModuleOp module, GenericAnalysis &a,
         return WalkResult::interrupt();
       };
       if (auto l = dyn_cast<affine::AffineForOp>(inner)) {
-        if (!l.hasConstantLowerBound() || !l.hasConstantUpperBound() ||
-            l.getNumIterOperands())
-          return bad("only static rectangular affine loops without iter_args "
+        if (!l.hasConstantLowerBound() || !l.hasConstantUpperBound())
+          return bad("only static rectangular affine loops "
                      "supported");
         int64_t lo = l.getConstantLowerBound(), hi = l.getConstantUpperBound(),
                 step = l.getStep().getSExtValue();
         if (lo < 0 || hi <= lo || hi > INT32_MAX || step <= 0)
           return bad("invalid loop domain");
         ivs[l.getInductionVar()] = {lo, lo + (hi - lo - 1) / step * step + 1};
-        t.loops.push_back({inner, l.getInductionVar(), lo, hi, step});
+        if (llvm::any_of(l->getResultTypes(),
+                         [](Type type) { return !type.isIntOrIndexOrFloat(); }))
+          return bad(
+              "loop-carried values must have scalar integer/index/float type");
+        t.loops.push_back({inner, l.getInductionVar(), lo, hi, step,
+                           l.getNumIterOperands() != 0});
         return WalkResult::advance();
       }
       if (auto l = dyn_cast<scf::ForOp>(inner)) {
         int64_t lo, hi, step;
         if (!constant(l.getLowerBound(), lo) ||
             !constant(l.getUpperBound(), hi) || !constant(l.getStep(), step) ||
-            l.getNumRegionIterArgs() || lo < 0 || hi <= lo || hi > INT32_MAX ||
-            step <= 0)
-          return bad(
-              "only static rectangular scf.for without iter_args supported");
+            lo < 0 || hi <= lo || hi > INT32_MAX || step <= 0)
+          return bad("only static rectangular scf.for supported");
         ivs[l.getInductionVar()] = {lo, lo + (hi - lo - 1) / step * step + 1};
-        t.loops.push_back({inner, l.getInductionVar(), lo, hi, step});
+        if (llvm::any_of(l->getResultTypes(),
+                         [](Type type) { return !type.isIntOrIndexOrFloat(); }))
+          return bad(
+              "loop-carried values must have scalar integer/index/float type");
+        t.loops.push_back({inner, l.getInductionVar(), lo, hi, step,
+                           l.getNumRegionIterArgs() != 0});
+        return WalkResult::advance();
+      }
+      if (auto cast = dyn_cast<memref::CastOp>(inner)) {
+        auto source = local.find(cast.getSource());
+        if (source == local.end() ||
+            !memref::CastOp::areCastCompatible({cast.getSource().getType()},
+                                               {cast.getType()}))
+          return bad(
+              "body memref.cast does not preserve declared source storage");
+        local[cast.getResult()] = source->second;
         return WalkResult::advance();
       }
       GenericAccess access;
@@ -495,7 +526,7 @@ bool orbit::taskflow::analyzeGenericProgram(ModuleOp module, GenericAnalysis &a,
           writers[access.storage].push_back(inner);
         }
         if (access.read) {
-          if (a.storages[access.storage].role == "input")
+          if (isInputStorageRole(a.storages[access.storage].role))
             access.readVersions.push_back(a.storages[access.storage].id +
                                           ":initial");
           for (const auto &previousTask : a.tasks)
@@ -550,7 +581,7 @@ bool orbit::taskflow::analyzeGenericProgram(ModuleOp module, GenericAnalysis &a,
   if (a.tasks.empty())
     return fail(e, "no Taskflow tasks");
   for (size_t i = 0; i < a.storages.size(); ++i)
-    if (a.storages[i].role == "output") {
+    if (isOutputStorageRole(a.storages[i].role)) {
       std::vector<Interval> box;
       for (auto n : a.storages[i].shape)
         box.push_back({0, n});
@@ -599,9 +630,13 @@ orbit::taskflow::serializeGenericAnalysis(const GenericAnalysis &a) {
     llvm::json::Array accesses, deps, loops;
     for (auto d : t.dependencies)
       deps.push_back(a.tasks[d].id);
-    for (auto &l : t.loops)
-      loops.push_back(llvm::json::Object{
-          {"lower", l.lower}, {"upper", l.upper}, {"step", l.step}});
+    for (auto &l : t.loops) {
+      llvm::json::Object entry{
+          {"lower", l.lower}, {"upper", l.upper}, {"step", l.step}};
+      if (l.loopCarried)
+        entry["loop_carried"] = true;
+      loops.push_back(std::move(entry));
+    }
     for (auto &x : t.accesses) {
       llvm::json::Array region, versions;
       for (auto &v : x.readVersions)

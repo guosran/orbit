@@ -1,5 +1,6 @@
 #include "Taskflow/ProgramGraphAIE.h"
 #include "Taskflow/ProgramGraphAIR.h"
+#include "Taskflow/ProgramGraphAIRSelection.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -402,11 +403,10 @@ bool expandAddresses(ArrayRef<int64_t> sizes, ArrayRef<int64_t> strides,
 }
 } // namespace
 
-bool orbit::taskflow::checkProgramGraphAIE(const ProgramGraph &g,
-                                           ModuleOp expectedAIR,
-                                           ModuleOp actualAIE,
-                                           j::Value &receipt,
-                                           std::string &error) {
+bool orbit::taskflow::checkProgramGraphAIE(
+    const ProgramGraph &g, ModuleOp expectedAIR, ModuleOp actualAIE,
+    j::Value &receipt, std::string &error,
+    const ProgramGraphAIRSelection *selection) {
   error.clear();
   receipt = nullptr;
   auto reject = [&](const std::string &s) {
@@ -427,7 +427,8 @@ bool orbit::taskflow::checkProgramGraphAIE(const ProgramGraph &g,
   OwningOpRef<ModuleOp> regenerated;
   j::Value manifest = nullptr;
   std::string detail;
-  if (!lowerProgramGraphToAIR(g, regenerated, manifest, detail))
+  if (!lowerProgramGraphToAIR(g, regenerated, manifest, detail, nullptr,
+                              selection))
     return reject("cannot regenerate source-backed AIR: " + detail);
   if (printed(*regenerated) != printed(expectedAIR))
     return reject("expected AIR differs from regenerated frozen graph/source "
@@ -540,6 +541,37 @@ bool orbit::taskflow::checkProgramGraphAIE(const ProgramGraph &g,
     if (runtimeBlock.getArgument(i).getType() !=
         g.source.storages[abiStorage[i]].root.getType())
       return reject("actual runtime BO shape/type differs");
+  // A wave owns only the copies used by its authoritative selected events.
+  // Other waves may share the same physical pool, or leave an entirely idle
+  // pool declaration which the compiler is free to remove.
+  std::set<size_t> selectedAllocations;
+  for (size_t event = 0; event < g.events.size(); ++event) {
+    if (selection && (event < selection->begin || event >= selection->end))
+      continue;
+    for (const auto &copies : {g.events[event].reads, g.events[event].writes})
+      for (size_t copy : copies)
+        selectedAllocations.insert(g.copies[copy].allocation);
+  }
+  std::map<Coordinate, std::map<std::string, size_t>> inactivePoolTypes;
+  // Inventory before canonicalization: canonicalization may erase dead AIR
+  // allocations while the installed AIR-to-AIE compiler retains their empty
+  // declarations. Such declarations never authorize executable accesses.
+  regenerated->walk([&](Operation *operation) {
+    if (!named(operation, "air.herd"))
+      return;
+    Coordinate owner(integer(operation, "x_loc"), integer(operation, "y_loc"));
+    operation->walk([&](memref::AllocOp pool) {
+      bool selected = false;
+      if (auto ids = field<DenseI64ArrayAttr>(pool, "orbit.allocations")) {
+        for (int64_t id : ids.asArrayRef())
+          selected |= id >= 0 && selectedAllocations.count(size_t(id));
+      } else if (auto id = field<IntegerAttr>(pool, "orbit.allocation"))
+        selected =
+            id.getInt() >= 0 && selectedAllocations.count(size_t(id.getInt()));
+      if (!selected)
+        ++inactivePoolTypes[owner][printed(pool.getType())];
+    });
+  });
   std::map<Coordinate, ScalarTrace> traces;
   std::map<Value, size_t, VLess> actualAllocations;
   std::map<size_t, Value> logicalBuffers;
@@ -595,6 +627,13 @@ bool orbit::taskflow::checkProgramGraphAIE(const ProgramGraph &g,
       return reject("invalid reference physical slice manifest");
     if (!expected.block(herd->getRegion(0).front()))
       return reject("reference scalar trace: " + expected.error);
+    for (auto it = expected.buffers.begin(); it != expected.buffers.end();) {
+      if (!selectedAllocations.count(it->first)) {
+        expected.bases.erase(it->first);
+        it = expected.buffers.erase(it);
+      } else
+        ++it;
+    }
     // Provenance is cross-checked at the pool AND at every source-backed view.
     core->walk([&](memref::ReinterpretCastOp view) {
       auto id = field<IntegerAttr>(view, "orbit.allocation");
@@ -709,9 +748,24 @@ bool orbit::taskflow::checkProgramGraphAIE(const ProgramGraph &g,
     if (n == "aie.external_buffer" && !o->use_empty())
       bad = true;
     if (n == "aie.buffer") {
-      ++bufferCount;
-      if (o->getNumResults() != 1 || !actualAllocations.count(o->getResult(0)))
+      if (o->getNumResults() != 1) {
         bad = true;
+      } else if (actualAllocations.count(o->getResult(0))) {
+        ++bufferCount;
+      } else {
+        // Only an exact, unused reference pool may lack a selected slice.
+        // Any scalar, DMA, or other SSA use makes it executable payload and
+        // must be covered by the normal slice/trace/transfer proof instead.
+        auto owner = o->getNumOperands() == 1 ? coordinate(o->getOperand(0))
+                                              : Coordinate{-1, -1};
+        auto &remaining =
+            inactivePoolTypes[owner][printed(o->getResult(0).getType())];
+        if (!o->getResult(0).use_empty() || !cores.count(owner) ||
+            field<IntegerAttr>(o, "address") || !remaining)
+          bad = true;
+        else
+          --remaining;
+      }
     }
     if (n == "aie.lock") {
       if (o->getNumOperands() != 1) {
@@ -1043,7 +1097,7 @@ bool orbit::taskflow::checkProgramGraphAIE(const ProgramGraph &g,
     }
     auto xy = coordinate(o->getOperand(0));
     auto plio = field<BoolAttr>(o, "plio");
-    if (xy.second != 0 || xy.first < 0 || xy.first > 3 ||
+    if (xy.second != 0 || xy.first < 0 || xy.first >= 8 ||
         (plio && plio.getValue()) ||
         !shims
              .emplace(symbol.str(),
@@ -1114,7 +1168,9 @@ bool orbit::taskflow::checkProgramGraphAIE(const ProgramGraph &g,
   std::map<size_t, std::pair<size_t, bool>> eventStream;
   size_t selectedElements = 0, actualElements = 0;
   for (auto &ev : g.events)
-    if (ev.kind == "transfer") {
+    if (ev.kind == "transfer" &&
+        (!selection || (size_t(&ev - g.events.data()) >= selection->begin &&
+                        size_t(&ev - g.events.data()) < selection->end))) {
       if (!ev.transferRegion)
         return reject("selected transfer has no exact rectangle");
       const auto &r = *ev.transferRegion;

@@ -29,7 +29,6 @@ include_directories(${PROJECT_SOURCE_DIR}/include)
 include_directories(${PROJECT_BINARY_DIR}/include)
 
 option(ORBIT_ENABLE_AIR "Build standalone direct Taskflow-to-AIR backend" OFF)
-option(ORBIT_ENABLE_NEURA "Build legacy Amoeba/Neura backend" ON)
 option(ORBIT_ENABLE_ORTOOLS "Enable optional native C++ CP-SAT optimization" OFF)
 option(ORBIT_ENABLE_SCIP "Enable optional native C++ joint MILP optimization" OFF)
 if(ORBIT_ENABLE_ORTOOLS)
@@ -38,46 +37,6 @@ endif()
 if(ORBIT_ENABLE_SCIP)
   find_package(SCIP CONFIG REQUIRED)
 endif()
-if(ORBIT_ENABLE_NEURA)
-  include_directories(${PROJECT_SOURCE_DIR}/thirdparty/neura/include
-                      ${PROJECT_BINARY_DIR}/thirdparty/neura/include)
-  add_subdirectory(thirdparty)
-endif()
 add_subdirectory(include)
 add_subdirectory(lib)
 add_subdirectory(tools)
-
-if(ORBIT_ENABLE_NEURA)
-# ===--------------------------------------------------------------------===#
-# LIT test setup
-# ===--------------------------------------------------------------------===#
-
-# Tools built by this project or LLVM
-set(MLIR_AMOEBA_OPT ${CMAKE_BINARY_DIR}/tools/mlir-amoeba-opt/mlir-amoeba-opt)
-set(AMOEBA_COMPILER ${CMAKE_BINARY_DIR}/tools/amoeba-compiler/amoeba-compiler)
-set(FILECHECK ${LLVM_TOOLS_BINARY_DIR}/FileCheck)
-set(MLIR_OPT ${LLVM_TOOLS_BINARY_DIR}/mlir-opt)
-set(MLIR_TRANSLATE ${LLVM_TOOLS_BINARY_DIR}/mlir-translate)
-set(LLC ${LLVM_TOOLS_BINARY_DIR}/llc)
-set(CLANG ${LLVM_TOOLS_BINARY_DIR}/clang)
-
-# Configures lit.cfg from lit.cfg.in
-configure_file(
-  ${CMAKE_SOURCE_DIR}/test/lit.cfg.in
-   ${CMAKE_BINARY_DIR}/test/lit.cfg
-  # ${CMAKE_SOURCE_DIR}/test/lit.cfg
-  @ONLY
-)
-
-if(NOT LLVM_EXTERNAL_LIT)
-  set(LLVM_EXTERNAL_LIT "${LLVM_TOOLS_BINARY_DIR}/llvm-lit")
-endif()
-
-# Adds a custom target for running lit tests
-add_custom_target(check-amoeba
-  COMMAND ${LLVM_EXTERNAL_LIT} -sv ${CMAKE_BINARY_DIR}/test
-  DEPENDS mlir-amoeba-opt
-  WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-  COMMENT "Running Amoeba Dialect Tests with lit"
-)
-endif()

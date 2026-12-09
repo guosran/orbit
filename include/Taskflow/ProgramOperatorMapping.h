@@ -1,6 +1,7 @@
 #ifndef ORBIT_TASKFLOW_PROGRAM_OPERATOR_MAPPING_H
 #define ORBIT_TASKFLOW_PROGRAM_OPERATOR_MAPPING_H
 #include "Taskflow/ProgramOperatorSource.h"
+#include "Taskflow/PhysicalLayout.h"
 #include "Taskflow/ProgramSearch.h"
 namespace orbit::taskflow {
 // Logical source instances stay unique even when a cover uses many cores or
@@ -15,6 +16,9 @@ struct ProgramOperatorPackedFragment {
   int64_t bytes = 0;
   std::vector<int64_t> sourceOffsets, sourceExtents;
   std::vector<int64_t> physicalShape, physicalOffsets, strides;
+  // Optional exact dense split/permutation of sourceExtents. The registered
+  // executable must accept this layout; absence retains legacy padded slices.
+  std::optional<PhysicalLayout> physicalLayout;
 };
 struct ProgramOperatorPackedInput {
   size_t sourceValue = 0;
@@ -121,7 +125,8 @@ bool applyProgramOperatorRegisteredMappingAction(
 ProgramSearchEvaluation evaluateProgramOperatorMappingCandidate(
     std::shared_ptr<const ProgramOperatorSource>,
     const ProgramOperatorMappingCandidate &, const StaticConfig &,
-    llvm::StringRef hostMemory, ProgramGraph &materialized);
+    llvm::StringRef hostMemory, ProgramGraph &materialized,
+    const std::function<void(llvm::StringRef)> &progress = {});
 bool parseProgramOperatorMappingRegistrations(
     const ProgramOperatorSource &, const llvm::json::Value &catalogue,
     const std::vector<ProgramOperatorImplementation> &,
@@ -133,6 +138,23 @@ bool parseProgramOperatorMappingRegistrations(
 // still evaluated for joint resource/resident/scratch feasibility. The selected
 // candidate must be fully materialized and checked before executable replay.
 struct ProgramOperatorMappingDomain;
+// Prepares catalogue facts once without enumerating alternative whole covers.
+// The baseline is an exact cover used solely for the immutable ABI certificate.
+bool prepareProgramOperatorSelectionDomain(
+    const ProgramOperatorSource &,
+    const std::vector<ProgramOperatorImplementation> &,
+    const std::map<std::string, ProgramOperatorExecutionVariant> &,
+    llvm::StringRef registrationIdentity, const StaticConfig &,
+    llvm::StringRef hostMemory, const std::vector<size_t> &baseline,
+    std::shared_ptr<const ProgramOperatorMappingDomain> &, std::string &error,
+    const ProgramOperatorInvocationControlModel *controlModel = nullptr,
+    const std::function<void(llvm::StringRef)> &progress = {});
+ProgramSearchEvaluation evaluateProgramOperatorSelectionDomain(
+    const ProgramOperatorMappingDomain &, const std::vector<size_t> &selected,
+    llvm::StringRef priorityPolicy = "source-order",
+    const std::vector<size_t> *implementationPriorityKeys = nullptr);
+std::string programOperatorMappingDomainIdentity(
+    const ProgramOperatorMappingDomain &);
 bool prepareProgramOperatorMappingDomain(
     const ProgramOperatorSource &,
     const std::vector<ProgramOperatorImplementation> &,

@@ -326,15 +326,13 @@ validation boundaries are described in
 | Uniform file verification | `qwen-r19-verification.py` |
 | Actual local-choice coverage | `audit-r19-choice-coverage.py` |
 
-The versioned preparation, continuation, splitting and diagnostic helpers are
-immutable producers in the experiment's evidence chain. Old versions remain
-because actual manifests seal their exact paths and bytes. Their continued
-presence does not make an old diagnostic a priced implementation. Use the
-admitted campaign and its explicit preparation/verifier protocol; do not choose
-a historical helper by its version suffix or silently overwrite its outputs.
-The original fitter remains sealed as `fit-r19-catalogue.py`; the initial
-catalogue's two explicit schema upgrades retain its original fit receipt and
-prices. New frontier fits use the corrected v2 producer.
+Superseded preparation, continuation, splitting and diagnostic versions are
+preserved in the external source snapshot described in [README.md](README.md).
+Their old manifests continue to bind the archived original paths and bytes;
+those receipts have not been retargeted to current producers. New frontier fits
+use the v2 fitter. Its verification and saved-trace contract tests now exercise
+that active producer. The cache-aware campaign's subprocess contracts are kept
+with its v2 test suite rather than importing an obsolete campaign driver.
 
 The registered C++ search first evaluates a complete joint coordinate pass to
 obtain an initial proposal, then runs the uncapped beam and general cover/ready

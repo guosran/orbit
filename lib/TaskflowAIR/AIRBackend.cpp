@@ -3,7 +3,6 @@
 #include "Taskflow/GenericMapping.h"
 #include "Taskflow/ProgramGraphAIR.h"
 #include "Taskflow/ProgramTargetBinding.h"
-#include "Taskflow/StaticMapping.h"
 #include "TaskflowDialect/TaskflowOps.h"
 #include "mlir/Conversion/AffineToStandard/AffineToStandard.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
@@ -1009,9 +1008,9 @@ bool orbit::taskflow::checkGenericAIRMapping(const GenericAnalysis &a,
     }
     bool input = direction.getValue() == "host_to_l1";
     (input ? inputDMAs : outputDMAs).push_back(op);
-    if ((input && storage->role != "input") ||
-        (!input &&
-         (direction.getValue() != "l1_to_host" || storage->role != "output"))) {
+    if ((input && !isInputStorageRole(storage->role)) ||
+        (!input && (direction.getValue() != "l1_to_host" ||
+                    !isOutputStorageRole(storage->role)))) {
       valid = false;
       return;
     }

@@ -1,5 +1,7 @@
 #include "Taskflow/GenericMapping.h"
+#include "Taskflow/ProgramDataRetention.h"
 #include "Taskflow/ProgramTargetBinding.h"
+#include "Taskflow/TaskPlacement.h"
 #include "llvm/Support/MD5.h"
 #include "llvm/Support/raw_ostream.h"
 #include <algorithm>
@@ -290,13 +292,17 @@ struct State {
         const std::vector<GenericTilePhase> &phases)
       : p(p), a(a), phases(phases) {}
   int64_t allocation(size_t storage, size_t phase, bool onHost,
-                     const GenericTileRegion *demand = nullptr) const {
+                     const GenericTileRegion *demand = nullptr,
+                     bool incoming = false) const {
     const auto &c = p.communication;
     if (onHost)
       return host[storage] == SIZE_MAX ? -1 : int64_t(host[storage]);
     std::string key = p.strategy == "serial-tiled" && demand
                           ? poolKey(p, phases[phase], phase, *demand)
                           : "storage-" + std::to_string(storage) + ".data";
+    if (incoming && p.strategy == "serial-tiled" && demand && demand->read &&
+        demand->write)
+      key += ".incoming";
     for (size_t i = 0; i < c.allocations.size(); ++i) {
       const auto &al = c.allocations[i];
       if (al.storage == storage && al.memory == p.memoryBinding.localMemory &&
@@ -317,7 +323,7 @@ struct State {
         host[c.allocations[i].storage] = i;
     for (size_t cell = 0; cell < c.regions.size(); ++cell) {
       size_t storage = c.regions[cell].storage;
-      if (a.storages[storage].role != "input")
+      if (!isInputStorageRole(a.storages[storage].role))
         continue;
       if (host[storage] == SIZE_MAX)
         return fail(error, "missing initial input location");
@@ -387,7 +393,12 @@ struct State {
     return true;
   }
   void clearLocal(size_t event, size_t al) {
-    if (p.communication.allocations[al].memory == p.memoryBinding.hostMemory)
+    // A tiled pool slot is recycled as a whole. A resident allocation instead
+    // contains distinct source regions: a disjoint writer must preserve the
+    // other regions until the final joined output is consumed. write() handles
+    // overwrite dependencies for each cell that actually changes.
+    if (p.strategy != "serial-tiled" ||
+        p.communication.allocations[al].memory == p.memoryBinding.hostMemory)
       return;
     for (auto item : available[al]) {
       beforeOverwrite(event, item.second);
@@ -416,9 +427,9 @@ struct State {
                      [&](const auto &r) { return r.storage == t.storage; });
     if (demand == sourcePhase.regions.end() && p.strategy == "serial-tiled")
       return fail(error, "DMA has no source instance access");
-    int64_t local =
-        allocation(t.storage, phase, false,
-                   demand == sourcePhase.regions.end() ? nullptr : &*demand);
+    int64_t local = allocation(
+        t.storage, phase, false,
+        demand == sourcePhase.regions.end() ? nullptr : &*demand, input);
     int64_t external = allocation(t.storage, phase, true);
     if (local < 0 || external < 0)
       return fail(error, "DMA allocation binding missing");
@@ -455,6 +466,18 @@ struct State {
       if (al < 0)
         return fail(error, "compute allocation binding missing");
       auto cells = partition.cells(region(r));
+      if (r.read && initializer < 0 && r.write &&
+          p.strategy == "serial-tiled") {
+        int64_t incoming = allocation(r.storage, phase, false, &r, true);
+        if (incoming >= 0 &&
+            std::all_of(cells.begin(), cells.end(), [&](size_t cell) {
+              auto found = available[incoming].find(cell);
+              return found != available[incoming].end() &&
+                     int64_t(p.communication.copies[found->second].version) ==
+                         latest[cell];
+            }))
+          al = incoming;
+      }
       if (r.read && initializer < 0)
         for (size_t cell : cells)
           if (!read(event, al, cell, error))
@@ -797,9 +820,9 @@ bool orbit::taskflow::checkProgramCommunication(const GenericAnalysis &a,
   }
   std::map<size_t, std::string> inputs, outputs;
   for (size_t storage = 0; storage < a.storages.size(); ++storage) {
-    if (a.storages[storage].role == "input")
+    if (isInputStorageRole(a.storages[storage].role))
       inputs[storage] = p.memoryBinding.hostMemory;
-    if (a.storages[storage].role == "output")
+    if (isOutputStorageRole(a.storages[storage].role))
       outputs[storage] = p.memoryBinding.hostMemory;
   }
   if (c.inputLocations != inputs || c.outputLocations != outputs)
@@ -823,8 +846,26 @@ bool orbit::taskflow::checkProgramCommunication(const GenericAnalysis &a,
                 "program-call coverage/submission/stage contract mismatch");
   ProgramDataPolicy policy;
   if (!parseProgramDataPolicy(p.choices.dataOrganization, policy, error) ||
-      c.dataPolicy != policy || !c.placements.empty())
+      c.dataPolicy != policy)
     return fail(error, "data policy differs from checked mapping choice");
+  if (c.placements.size() != p.taskImplementations.size())
+    return fail(error,
+                "native graph task placements omit source implementations");
+  for (const auto &implementation : p.taskImplementations) {
+    auto found = std::find_if(
+        c.placements.begin(), c.placements.end(),
+        [&](const auto &place) { return place.task == implementation.task; });
+    if (found == c.placements.end() ||
+        found->resource != p.memoryBinding.computeResource ||
+        found->memory != p.memoryBinding.localMemory ||
+        found->implementation != implementation.kind ||
+        found->resourceCount != 1 ||
+        found->resourceShape != std::vector<int64_t>({1, 1}))
+      return fail(error,
+                  "native task placement differs from actual one-core herd");
+  }
+  if (!checkTaskPlacementChoices(a, c, error))
+    return false;
   std::vector<GenericTilePhase> resident;
   const std::vector<GenericTilePhase> *phases;
   if (!phasesFor(a, p, resident, phases, error))
@@ -890,10 +931,13 @@ bool orbit::taskflow::checkProgramCommunication(const GenericAnalysis &a,
   for (size_t i = 0; i < allocations.size(); ++i)
     if (allocations[i].memory == p.memoryBinding.hostMemory)
       host[allocations[i].storage] = i;
-  auto local = [&](size_t phase, const GenericTileRegion &r) -> int64_t {
+  auto local = [&](size_t phase, const GenericTileRegion &r,
+                   bool incoming = false) -> int64_t {
     std::string key = p.strategy == "serial-tiled"
                           ? poolKey(p, (*phases)[phase], phase, r)
                           : "storage-" + std::to_string(r.storage) + ".data";
+    if (incoming && p.strategy == "serial-tiled" && r.read && r.write)
+      key += ".incoming";
     for (size_t i = 0; i < allocations.size(); ++i)
       if (allocations[i].memory == p.memoryBinding.localMemory &&
           allocations[i].key == key && allocations[i].storage == r.storage &&
@@ -914,7 +958,8 @@ bool orbit::taskflow::checkProgramCommunication(const GenericAnalysis &a,
     if (version.producer >= 0)
       continue;
     size_t cell = version.region;
-    if (a.storages[regions[cell].storage].role != "input" || latest[cell] >= 0)
+    if (!isInputStorageRole(a.storages[regions[cell].storage].role) ||
+        latest[cell] >= 0)
       return fail(error, "fabricated or duplicate initial version");
     latest[cell] = v;
     seenVersions[v] = true;
@@ -940,7 +985,7 @@ bool orbit::taskflow::checkProgramCommunication(const GenericAnalysis &a,
     seenCopies[copy] = true;
   }
   for (size_t cell = 0; cell < regions.size(); ++cell)
-    if (a.storages[regions[cell].storage].role == "input" &&
+    if (isInputStorageRole(a.storages[regions[cell].storage].role) &&
         (latest[cell] < 0 ||
          !available[host[regions[cell].storage]].count(cell)))
       return fail(error, "missing initial input version/copy");
@@ -1029,12 +1074,12 @@ bool orbit::taskflow::checkProgramCommunication(const GenericAnalysis &a,
       auto foundRegion =
           std::find_if(phase.regions.begin(), phase.regions.end(),
                        [&](const auto &r) { return r.storage == t.storage; });
+      bool input = t.direction == "host_to_l1";
       int64_t al = foundRegion == phase.regions.end()
-                       ? local(event.phase, demand)
-                       : local(event.phase, *foundRegion);
+                       ? local(event.phase, demand, input)
+                       : local(event.phase, *foundRegion, input);
       if (al < 0 || host[t.storage] == SIZE_MAX)
         return fail(error, "DMA placement inaccessible");
-      bool input = t.direction == "host_to_l1";
       int64_t countBytes = 0;
       for (size_t cell : partition.cells(region(t, a))) {
         expectedReads.emplace(input ? host[t.storage] : size_t(al), cell);
@@ -1081,9 +1126,21 @@ bool orbit::taskflow::checkProgramCommunication(const GenericAnalysis &a,
         int64_t al = local(event.phase, r);
         if (al < 0)
           return fail(error, "source task has no local allocation");
-        for (size_t cell : partition.cells(region(r))) {
+        auto cells = partition.cells(region(r));
+        int64_t source = al;
+        if (r.read && r.write && p.strategy == "serial-tiled") {
+          int64_t incoming = local(event.phase, r, true);
+          if (incoming >= 0 &&
+              std::all_of(cells.begin(), cells.end(), [&](size_t cell) {
+                auto found = available[incoming].find(cell);
+                return found != available[incoming].end() &&
+                       int64_t(c.copies[found->second].version) == latest[cell];
+              }))
+            source = incoming;
+        }
+        for (size_t cell : cells) {
           if (r.read && initializedStorage < 0)
-            expectedReads.emplace(al, cell);
+            expectedReads.emplace(source, cell);
           if (r.write)
             expectedWrites.emplace(al, cell);
         }
@@ -1134,7 +1191,8 @@ bool orbit::taskflow::checkProgramCommunication(const GenericAnalysis &a,
         seenVersions[value.version] = true;
         latest[cell] = value.version;
       }
-      if (al.memory != p.memoryBinding.hostMemory &&
+      if (p.strategy == "serial-tiled" &&
+          al.memory != p.memoryBinding.hostMemory &&
           reset.insert(value.allocation).second) {
         for (auto old : available[value.allocation]) {
           beforeOverwrite(old.second);
@@ -1187,7 +1245,7 @@ bool orbit::taskflow::checkProgramCommunication(const GenericAnalysis &a,
     return fail(error, "unproduced or unused fabricated version");
   for (size_t cell = 0; cell < regions.size(); ++cell) {
     size_t storage = regions[cell].storage;
-    if (a.storages[storage].role != "output")
+    if (!isOutputStorageRole(a.storages[storage].role))
       continue;
     auto found = available[host[storage]].find(cell);
     if (latest[cell] < 0 || found == available[host[storage]].end() ||
@@ -1297,6 +1355,8 @@ llvm::json::Value orbit::taskflow::serializeProgramCommunication(
     stream << v;
     word(value);
   };
+  if (!c.retentionChoices.empty())
+    jsonWord(serializeProgramDataRetention(c.retentionChoices));
   jsonWord(c.estimatedMakespanMs ? llvm::json::Value(*c.estimatedMakespanMs)
                                  : llvm::json::Value(nullptr));
   for (const auto &estimate : c.computeEstimates)
@@ -1535,6 +1595,7 @@ llvm::json::Value orbit::taskflow::serializeProgramCommunication(
   return llvm::json::Object{
       {"schema", "orbit.program.communication.v2"},
       {"data_organization", programDataPolicyName(c.dataPolicy).str()},
+      {"retention_choices", serializeProgramDataRetention(c.retentionChoices)},
       {"body_fingerprint", c.bodyFingerprint},
       {"data_edges", std::move(dataEdges)},
       {"order_edges", std::move(orderEdges)},
@@ -1546,18 +1607,18 @@ llvm::json::Value orbit::taskflow::serializeProgramCommunication(
                                     ? llvm::json::Value(*c.estimatedMakespanMs)
                                     : llvm::json::Value(nullptr)},
       {"transfer_bytes", c.transferBytes},
-      {"adapter", c.placements.empty()
+      {"adapter", c.allocationLifetime == "phase-pool"
                       ? "native arbitrary-rank adapter of Static "
                         "allocation/version/location-copy semantics"
                       : "whole-task exact-region adapter of actual Taskflow "
                         "analysis to Static target contracts"},
       {"memory_peak_bytes", std::move(peaks)},
       {"memory_lifetime_scope",
-       c.placements.empty()
+       c.allocationLifetime == "phase-pool"
            ? "native physical pool phase intervals; copies have event validity"
            : "event intervals count distinct allocations once; phase fields "
              "are conservative summaries"},
-      {"schedule", c.placements.empty()
+      {"schedule", c.allocationLifetime == "phase-pool"
                        ? "explicit group control, core order and copy "
                          "producer/overwrite dependencies; ordinals are a "
                          "topological witness, not completion barriers"

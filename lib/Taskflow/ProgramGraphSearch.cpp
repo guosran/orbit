@@ -1,4 +1,5 @@
 #include "Taskflow/ProgramMapping.h"
+#include "Taskflow/ProgramDataRetention.h"
 #include "Taskflow/ProgramTargetBinding.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include <algorithm>
@@ -42,6 +43,9 @@ bool orbit::taskflow::rebindProgramGraph(
   if (!checkProgramGraph(reference, error) ||
       !validateMemoryArchitecture(target, error))
     return false;
+  if (!validateProgramDataRetention(reference.source, reference.regions,
+        target.memories, choice.retentionChoices, error))
+    return false;
   if (choice.placements.size() != reference.source.tasks.size())
     return fail(error, "one declared binding per source task required");
   std::vector<MappingTaskPlacement> places(choice.placements.size());
@@ -72,6 +76,7 @@ bool orbit::taskflow::rebindProgramGraph(
   g.links = target.links;
   g.placements = places;
   g.dataPolicy = choice.policy;
+  g.retentionChoices = choice.retentionChoices;
   g.computeEstimates = choice.computeEstimates;
   g.clockMHz = choice.clockMHz;
   g.events.clear();
@@ -351,10 +356,11 @@ bool orbit::taskflow::rebindProgramGraph(
       auto instance = reference.instances[instanceAt[old]];
       auto binding = places[instance.task];
       auto group = oldGroup[old];
-      if (choice.policy == ProgramDataPolicy::PhaseLocal &&
-          (group == SIZE_MAX || group != previousGroup)) {
+      if (group == SIZE_MAX || group != previousGroup) {
         for (auto it = available.begin(); it != available.end();)
-          if (imported[it->second])
+          if (imported[it->second] &&
+              programRegionDataPolicy(choice.policy, choice.retentionChoices,
+                g.regions[g.versions[it->first.first].region], it->first.second) == ProgramDataPolicy::PhaseLocal)
             it = available.erase(it);
           else
             ++it;
@@ -421,7 +427,7 @@ bool orbit::taskflow::rebindProgramGraph(
   }
   for (auto &entry : finalVersion) {
     auto storage = g.regions[entry.first].storage;
-    if (g.source.storages[storage].role != "output")
+    if (!isOutputStorageRole(g.source.storages[storage].role))
       continue;
     std::string memory;
     auto declared =

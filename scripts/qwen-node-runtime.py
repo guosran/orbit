@@ -8,6 +8,7 @@ Decode source/region implementations are a separate contract, not an opaque clai
 """
 import argparse
 import ast
+import copy
 import hashlib
 import inspect
 import json
@@ -40,6 +41,72 @@ def body_dump(node):
     return ast.dump(ast.Module(body=body, type_ignores=[]), include_attributes=False)
 
 
+# The graph interpreter below implements this approved source subset. Binding
+# arbitrary new helper bytes would not prove that the handwritten graph still
+# represents them. Cover full modules, including imports and configuration
+# initialization; comments and docstrings do not change this semantic check.
+APPROVED_SOURCE_AST_SHA256 = {
+    'qwen': 'af5f8ccc0c7a42e951d5c3a94adbbbf0a7d0271fb1d0e0a3cd114e2074f56f7d',
+    'llama': 'b23ddec4c124407659f5da5f4d5320400e591e5bf56d1b3f672d8afcb7bcd5e3',
+    'config': 'ec83316e47caf3d9ce85a1cf3bb938b7b58c9d88b95ed9fbb2867ad58e693dc5',
+}
+
+
+def semantic_ast_sha256(tree):
+    class WithoutDocstrings(ast.NodeTransformer):
+        def visit(self, node):
+            node = super().visit(node)
+            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                if (node.body and isinstance(node.body[0], ast.Expr) and
+                        isinstance(node.body[0].value, ast.Constant) and
+                        isinstance(node.body[0].value.value, str)):
+                    node.body = node.body[1:]
+            return node
+    semantic = WithoutDocstrings().visit(copy.deepcopy(tree))
+    return hashlib.sha256(ast.dump(semantic, include_attributes=False).encode()).hexdigest()
+
+
+def validate_configuration(tree):
+    required = dict(D=2048, INTER=11008, N_LAYERS=36, N_Q_HEADS=16, N_KV_HEADS=2,
+                    DH=128, VOCAB=151936, DQ=2048, DK=256, DV=256, RMS_EPS=1e-6)
+    assignments = {}
+    for statement in tree.body:
+        if isinstance(statement, ast.Assign):
+            for target in statement.targets:
+                if isinstance(target, ast.Name):
+                    assignments.setdefault(target.id, []).append(statement.value)
+
+    def constant(expression, visiting):
+        if isinstance(expression, ast.Constant) and type(expression.value) in (int, float):
+            return expression.value
+        if isinstance(expression, ast.Name):
+            return resolve(expression.id, visiting)
+        if isinstance(expression, ast.BinOp) and isinstance(expression.op, (ast.Mult, ast.FloorDiv)):
+            left, right = constant(expression.left, visiting), constant(expression.right, visiting)
+            return left * right if isinstance(expression.op, ast.Mult) else left // right
+        raise ValueError('Unrecognized Qwen constant expression')
+
+    def resolve(name, visiting):
+        definitions = assignments.get(name, [])
+        if len(definitions) != 1 or name in visiting:
+            raise ValueError('Missing, repeated or cyclic Qwen constant: ' + name)
+        return constant(definitions[0], visiting | {name})
+
+    for name, expected in required.items():
+        actual = resolve(name, set())
+        if type(actual) is not type(expected) or actual != expected:
+            raise ValueError('Unrecognized Qwen semantic constant: ' + name)
+
+
+def validate_source_files(source):
+    configurations = [binding for binding in source['bindings'] if binding['id'] == 'Qwen25Config.constants']
+    if len(configurations) != 1 or configurations[0].get('symbol') != 'config':
+        raise ValueError('Runtime source requires its Qwen25Config.constants binding')
+    for binding in source['bindings']:
+        if file_sha(binding['file']) != binding['sha256']:
+            raise ValueError('Runtime source binding changed: ' + binding['id'])
+
+
 # This recognizer protects the producer/consumer interpretation below. A source
 # change requires an explicit new extractor, rather than reusing a hand-written
 # node catalogue under a new hash.
@@ -65,29 +132,25 @@ def extract_prefill_source(triton_root, prompt_tokens):
         raise ValueError('Require a static prompt length in [1,2048]')
     root = Path(triton_root).resolve(strict=True)
     shared = root / 'examples/llm_q4nx'
-    paths = dict(qwen=shared / 'qwen25_prefill.py', llama=shared / 'llama_prefill.py')
+    paths = dict(qwen=shared / 'qwen25_prefill.py', llama=shared / 'llama_prefill.py',
+                 config=root / 'examples/qwen25_3b_q4nx/config.py')
     trees = {k: ast.parse(p.read_text()) for k, p in paths.items()}
     layer = method(trees['qwen'], 'Qwen25Prefill', '_layer')
     expected = ast.dump(ast.parse(LAYER_BODY), include_attributes=False)
     if body_dump(layer) != expected:
         raise ValueError('Qwen layer AST is outside the recognized source contract')
-    constants = ast.parse((root / 'examples/qwen25_3b_q4nx/config.py').read_text())
-    literals = {}
-    for statement in constants.body:
-        if isinstance(statement, ast.Assign) and len(statement.targets) == 1 and isinstance(statement.targets[0], ast.Name):
-            try:
-                literals[statement.targets[0].id] = ast.literal_eval(statement.value)
-            except (ValueError, TypeError):
-                pass
-    required = dict(D=2048, INTER=11008, N_LAYERS=36, N_Q_HEADS=16, N_KV_HEADS=2, DH=128, VOCAB=151936)
-    if any(literals.get(k) != v for k, v in required.items()):
-        raise ValueError('Unrecognized Qwen dimensions')
+    validate_configuration(trees['config'])
+    for name, tree in trees.items():
+        if semantic_ast_sha256(tree) != APPROVED_SOURCE_AST_SHA256[name]:
+            raise ValueError('Source AST is outside the recognized Qwen contract: ' + name)
     bindings = []
     symbols = [('qwen', 'Qwen25Prefill', '_layer'), ('llama', 'LlamaPrefill', 'prefill')]
     symbols += [('llama', 'LlamaPrefill', n) for n in ['_matmul', '_rms_norm', '_swiglu', '_rope', '_attention', '_kv_store', '_lm_head']]
     for source, owner, name in symbols:
         fn = method(trees[source], owner, name)
         bindings.append(dict(id=owner + '.' + name, file=str(paths[source]), sha256=file_sha(paths[source]), symbol=owner + '.' + name))
+    bindings.append(dict(id='Qwen25Config.constants', file=str(paths['config']),
+                         sha256=file_sha(paths['config']), symbol='config'))
     values, operators = [], []
     producer = {}
     def value(name, shape, dtype='f32', role='temporary'):
@@ -209,6 +272,7 @@ def make_prefiller_class(base, source, plan):
     """
     choices=validate_plan(source,plan)
     if plan.get('plan_id')!=digest({k:v for k,v in plan.items() if k!='plan_id'}):raise ValueError('Invalid plan identity')
+    validate_source_files(source)
     bindings={b['symbol']:b for b in source['bindings']}
     original_layer=base._layer;original_prefill=base.prefill
     for symbol, fn in [('Qwen25Prefill._layer',original_layer),('LlamaPrefill.prefill',original_prefill)]+[('LlamaPrefill.'+n,getattr(base,n)) for n in ['_matmul','_rms_norm','_swiglu','_rope','_attention','_kv_store','_lm_head']]:

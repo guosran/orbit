@@ -1,5 +1,7 @@
 #include "Taskflow/GenericAnalysis.h"
+#include "Taskflow/ProgramDataRetention.h"
 #include "Taskflow/ProgramMapping.h"
+#include "Taskflow/ProgramNativeProjection.h"
 #include "llvm/Support/raw_ostream.h"
 #include <algorithm>
 #include <cmath>
@@ -213,7 +215,7 @@ bool validateTransferChoices(const GenericAnalysis &a,
     } else {
       auto output =
           target.assumptions.outputLocations.find(a.storages[v.storage].id);
-      demanded = a.storages[v.storage].role == "output" &&
+      demanded = isOutputStorageRole(a.storages[v.storage].role) &&
                  output != target.assumptions.outputLocations.end() &&
                  output->second == v.targetMemory;
     }
@@ -236,12 +238,26 @@ bool validateTransferChoices(const GenericAnalysis &a,
   return true;
 }
 } // namespace
-bool orbit::taskflow::planProgramDataOrganization(
-    const GenericAnalysis &a, const StaticConfig &target,
-    const ProgramDataOrganizationChoice &choice, ProgramCommunicationPlan &c,
-    std::string &error) {
+static bool checkDataOrganizationImpl(const GenericAnalysis &,
+                                      const StaticConfig &,
+                                      const ProgramDataOrganizationChoice &,
+                                      llvm::StringRef,
+                                      const ProgramCommunicationPlan &,
+                                      std::string &);
+static bool
+planDataOrganizationImpl(const GenericAnalysis &a, const StaticConfig &target,
+                         const ProgramDataOrganizationChoice &choice,
+                         llvm::StringRef boundaryMemory,
+                         ProgramCommunicationPlan &c, std::string &error) {
+  if (!boundaryMemory.empty() &&
+      (choice.policy != ProgramDataPolicy::PhaseLocal || !choice.retentionChoices.empty() ||
+       std::none_of(target.memories.begin(), target.memories.end(),
+                    [&](const auto &m) { return m.id == boundaryMemory; })))
+    return reject(error, "boundary materialization requires phase-local policy "
+                         "and declared memory");
   c = {};
   c.dataPolicy = choice.policy;
+  c.retentionChoices = choice.retentionChoices;
   c.bodyFingerprint = a.bodyFingerprint;
   if (choice.semanticDependenciesOnly)
     c.schedule.policy = "dependency-order-witness";
@@ -251,12 +267,13 @@ bool orbit::taskflow::planProgramDataOrganization(
   c.links = target.links;
   for (size_t storage = 0; storage < a.storages.size(); ++storage) {
     const auto &source = a.storages[storage];
-    if (source.role == "input") {
+    if (isInputStorageRole(source.role)) {
       auto location = target.assumptions.initialLocations.find(source.id);
       if (location == target.assumptions.initialLocations.end())
         return reject(error, "missing declared input boundary location");
       c.inputLocations[storage] = location->second;
-    } else if (source.role == "output") {
+    }
+    if (isOutputStorageRole(source.role)) {
       auto location = target.assumptions.outputLocations.find(source.id);
       if (location == target.assumptions.outputLocations.end())
         return reject(error, "missing declared output boundary location");
@@ -268,6 +285,8 @@ bool orbit::taskflow::planProgramDataOrganization(
   std::vector<Effects> effects;
   if (!sourceEffects(a, choice.partitionExactRegions, effects, c.regions,
                      error))
+    return false;
+  if (!validateProgramDataRetention(a, c.regions, target.memories, choice.retentionChoices, error))
     return false;
   if (!validateTransferChoices(a, target, choice, effects, c.regions, error))
     return false;
@@ -328,7 +347,7 @@ bool orbit::taskflow::planProgramDataOrganization(
     return i;
   };
   for (size_t s = 0; s < c.regions.size(); ++s)
-    if (a.storages[c.regions[s].storage].role == "input") {
+    if (isInputStorageRole(a.storages[c.regions[s].storage].role)) {
       auto loc = target.assumptions.initialLocations.find(
           a.storages[c.regions[s].storage].id);
       if (loc == target.assumptions.initialLocations.end())
@@ -380,6 +399,7 @@ bool orbit::taskflow::planProgramDataOrganization(
       v.consumerEdges.push_back(edge);
     }
   };
+  std::vector<size_t> computeEvents(a.tasks.size(), SIZE_MAX);
   std::function<bool(size_t, const std::string &, size_t, size_t &)> ensure;
   ensure = [&](size_t cell, const std::string &memory, size_t consumer,
                size_t &copy) {
@@ -408,7 +428,7 @@ bool orbit::taskflow::planProgramDataOrganization(
         copy = source;
         return true;
       }
-      if (choice.policy == ProgramDataPolicy::RetainAcrossUsers) {
+      if (programRegionDataPolicy(choice.policy, choice.retentionChoices, c.regions[cell], memory) == ProgramDataPolicy::RetainAcrossUsers) {
         auto foundTarget = available.find({cell, memory});
         if (foundTarget != available.end() &&
             c.copies[foundTarget->second].version == size_t(latest[cell]))
@@ -450,6 +470,13 @@ bool orbit::taskflow::planProgramDataOrganization(
       size_t event =
           start("transfer", task, link->target, link->resource, link->id);
       read(source, event, false);
+      // Do not prefetch into an ELF-local slot before its source barrier.
+      if (!boundaryMemory.empty() && consumer < a.tasks.size())
+        for (size_t dep : a.tasks[consumer].dependencies) {
+          if (dep >= computeEvents.size() || computeEvents[dep] == SIZE_MAX)
+            return reject(error, "boundary transfer lacks source predecessor");
+          c.events[event].dependencies.push_back(computeEvents[dep]);
+        }
       c.events[event].transferRegion = c.regions[cell];
       c.events[event].transferBytes = b;
       size_t al = allocation(cell, link->target, task);
@@ -488,6 +515,7 @@ bool orbit::taskflow::planProgramDataOrganization(
       reads.push_back(copy);
     }
     size_t event = start("compute", task, place.memory, place.resource, "");
+    computeEvents[task] = event;
     for (size_t copy : reads)
       read(copy, event, true);
     for (size_t s : effects[task].writes) {
@@ -526,13 +554,30 @@ bool orbit::taskflow::planProgramDataOrganization(
              "source task dependency without value consumption"});
       }
     }
-    if (choice.policy == ProgramDataPolicy::PhaseLocal) {
+    if (!boundaryMemory.empty()) {
+      for (size_t cell : effects[task].writes) {
+        size_t copy;
+        if (!ensure(cell, boundaryMemory.str(), task, copy))
+          return false;
+      }
+      // A reconfiguration destroys all task-local contents. Only explicit
+      // boundary copies and external initial copies survive for later reloads.
+      for (auto it = available.begin(); it != available.end();) {
+        if (it->first.second != boundaryMemory &&
+            c.copies[it->second].createdBy >= 0)
+          it = available.erase(it);
+        else
+          ++it;
+      }
+    } else {
       // Every imported location is task-local, including intermediate copies
       // along a multi-hop route. Only external and compute-produced copies
       // remain valid sources for a later task under this policy.
       for (auto it = available.begin(); it != available.end();) {
         auto creator = c.copies[it->second].createdBy;
-        if (creator >= 0 && c.events[creator].kind == "transfer")
+        if (creator >= 0 && c.events[creator].kind == "transfer" &&
+            programRegionDataPolicy(choice.policy, choice.retentionChoices,
+                c.regions[it->first.first], it->first.second) == ProgramDataPolicy::PhaseLocal)
           it = available.erase(it);
         else
           ++it;
@@ -540,7 +585,7 @@ bool orbit::taskflow::planProgramDataOrganization(
     }
   }
   for (size_t s = 0; s < c.regions.size(); ++s)
-    if (a.storages[c.regions[s].storage].role == "output") {
+    if (isOutputStorageRole(a.storages[c.regions[s].storage].role)) {
       auto dest = target.assumptions.outputLocations.find(
           a.storages[c.regions[s].storage].id);
       if (dest == target.assumptions.outputLocations.end())
@@ -559,7 +604,7 @@ bool orbit::taskflow::planProgramDataOrganization(
                                      : c.events[copy.users.back()].phase + 1;
     size_t cell = c.versions[copy.version].region;
     size_t storage = c.regions[cell].storage;
-    if (a.storages[storage].role == "output" &&
+    if (isOutputStorageRole(a.storages[storage].role) &&
         target.assumptions.outputLocations.at(a.storages[storage].id) ==
             al.memory &&
         copy.version == size_t(latest[cell])) {
@@ -594,11 +639,11 @@ bool orbit::taskflow::planProgramDataOrganization(
     c.estimatedMakespanMs = duration;
   if (!finalizeProgramGraph(a, c, nullptr, error))
     return false;
-  return checkProgramDataOrganization(a, target, choice, c, error);
+  return checkDataOrganizationImpl(a, target, choice, boundaryMemory, c, error);
 }
-bool orbit::taskflow::checkProgramDataOrganization(
+static bool checkDataOrganizationImpl(
     const GenericAnalysis &a, const StaticConfig &target,
-    const ProgramDataOrganizationChoice &choice,
+    const ProgramDataOrganizationChoice &choice, llvm::StringRef boundaryMemory,
     const ProgramCommunicationPlan &c, std::string &error) {
   std::vector<Effects> effects;
   std::vector<MappingTaskPlacement> place;
@@ -615,12 +660,13 @@ bool orbit::taskflow::checkProgramDataOrganization(
   std::map<size_t, std::string> inputs, outputs;
   for (size_t storage = 0; storage < a.storages.size(); ++storage) {
     const auto &source = a.storages[storage];
-    if (source.role == "input") {
+    if (isInputStorageRole(source.role)) {
       auto location = target.assumptions.initialLocations.find(source.id);
       if (location == target.assumptions.initialLocations.end())
         return reject(error, "target lacks source input boundary");
       inputs[storage] = location->second;
-    } else if (source.role == "output") {
+    }
+    if (isOutputStorageRole(source.role)) {
       auto location = target.assumptions.outputLocations.find(source.id);
       if (location == target.assumptions.outputLocations.end())
         return reject(error, "target lacks source output boundary");
@@ -648,7 +694,9 @@ bool orbit::taskflow::checkProgramDataOrganization(
       !host.deviceStages.empty())
     return reject(
         error, "whole-task host region cannot fabricate a device submission");
-  if (c.dataPolicy != choice.policy || c.bodyFingerprint != a.bodyFingerprint ||
+  if (!validateProgramDataRetention(a, cells, target.memories, choice.retentionChoices, error))
+    return false;
+  if (c.dataPolicy != choice.policy || c.retentionChoices != choice.retentionChoices || c.bodyFingerprint != a.bodyFingerprint ||
       c.regions.size() != cells.size() || c.placements.size() != place.size())
     return reject(error, "source/policy/placement coverage mismatch");
   for (size_t t = 0; t < place.size(); ++t)
@@ -747,7 +795,7 @@ bool orbit::taskflow::checkProgramDataOrganization(
       auto cell = c.versions[copy.version].region;
       auto s = c.regions[cell].storage;
       auto loc = target.assumptions.initialLocations.find(a.storages[s].id);
-      if (a.storages[s].role != "input" ||
+      if (!isInputStorageRole(a.storages[s].role) ||
           c.versions[copy.version].producer != -1 || latest[cell] >= 0 ||
           copy.availableFrom != 0 ||
           loc == target.assumptions.initialLocations.end() ||
@@ -1016,7 +1064,7 @@ bool orbit::taskflow::checkProgramDataOrganization(
     size_t release =
         users[i].empty() ? copy.availableFrom + 1 : users[i].back() + 1;
     auto out = target.assumptions.outputLocations.find(a.storages[s].id);
-    bool final = a.storages[s].role == "output" &&
+    bool final = isOutputStorageRole(a.storages[s].role) &&
                  out != target.assumptions.outputLocations.end() &&
                  out->second == al.memory &&
                  copy.version == size_t(latest[cell]);
@@ -1025,9 +1073,13 @@ bool orbit::taskflow::checkProgramDataOrganization(
       release = c.events.size();
     }
     if (copy.createdBy >= 0 && c.events[copy.createdBy].kind == "transfer") {
-      if (users[i].empty() && !final)
+      if (users[i].empty() && !final &&
+          !(al.memory == boundaryMemory &&
+            c.versions[copy.version].producer >= 0 &&
+            c.events[copy.createdBy].task ==
+                c.events[c.versions[copy.version].producer].task))
         return reject(error, "unneeded creation transfer");
-      if (choice.policy == ProgramDataPolicy::RetainAcrossUsers &&
+      if (programRegionDataPolicy(choice.policy, choice.retentionChoices, c.regions[cell], al.memory) == ProgramDataPolicy::RetainAcrossUsers &&
           !retainedImports.insert({copy.version, al.memory}).second)
         return reject(error,
                       "retained policy duplicates a valid location copy");
@@ -1037,11 +1089,14 @@ bool orbit::taskflow::checkProgramDataOrganization(
         copy.releasedAfter != release || al.beginPhase != begin ||
         al.endPhase != end)
       return reject(error, "copy users/release/allocation lifetime mismatch");
-    if (choice.policy == ProgramDataPolicy::PhaseLocal && copy.createdBy >= 0 &&
-        c.events[copy.createdBy].kind == "transfer") {
+    if (programRegionDataPolicy(choice.policy, choice.retentionChoices, c.regions[cell], al.memory) == ProgramDataPolicy::PhaseLocal && copy.createdBy >= 0 &&
+        c.events[copy.createdBy].kind == "transfer" &&
+        al.memory != boundaryMemory) {
       // A transit copy can be consumed only by transfers, so compute-user
       // counting alone would silently permit retention across later tasks.
-      // Bind all uses to the importing task, independently of the builder.
+      // Bind all local uses to the importing task, independently of the
+      // builder. Explicit boundary materializations survive reconfiguration;
+      // their real consumers/lifetimes are checked separately above/below.
       std::set<size_t> consumers{c.events[copy.createdBy].task};
       for (auto u : users[i])
         consumers.insert(c.events[u].task);
@@ -1075,7 +1130,7 @@ bool orbit::taskflow::checkProgramDataOrganization(
   if (peaks != c.peakMemoryBytes)
     return reject(error, "event memory peak report mismatch");
   for (size_t cell = 0; cell < c.regions.size(); ++cell)
-    if (a.storages[c.regions[cell].storage].role == "output") {
+    if (isOutputStorageRole(a.storages[c.regions[cell].storage].role)) {
       size_t s = c.regions[cell].storage;
       auto loc = target.assumptions.outputLocations.find(a.storages[s].id);
       bool found = false;
@@ -1124,5 +1179,79 @@ bool orbit::taskflow::checkProgramDataOrganization(
     }
   if (instance != c.instances.size())
     return reject(error, "fabricated whole-task instance");
+  if (!boundaryMemory.empty()) {
+    if (choice.policy != ProgramDataPolicy::PhaseLocal || !choice.retentionChoices.empty() ||
+        std::none_of(target.memories.begin(), target.memories.end(),
+                     [&](const auto &m) { return m.id == boundaryMemory; }))
+      return reject(error, "invalid boundary materialization contract");
+    std::vector<size_t> computes(a.tasks.size(), SIZE_MAX);
+    for (size_t i = 0; i < c.events.size(); ++i)
+      if (c.events[i].kind == "compute")
+        computes[c.events[i].task] = i;
+    for (size_t task = 0; task < computes.size(); ++task) {
+      size_t event = computes[task];
+      size_t end =
+          task + 1 < computes.size() ? computes[task + 1] : c.events.size();
+      for (size_t written : c.events[event].writes) {
+        const auto &version = c.copies[written].version;
+        bool exported = false;
+        for (const auto &copy : c.copies)
+          exported |= copy.version == version &&
+                      c.allocations[copy.allocation].memory == boundaryMemory &&
+                      copy.createdBy >= int64_t(event) &&
+                      copy.createdBy < int64_t(end) &&
+                      c.events[copy.createdBy].task == task;
+        if (!exported)
+          return reject(error,
+                        "task write lacks actual boundary materialization");
+      }
+      for (size_t read : c.events[event].reads) {
+        size_t ancestor = read;
+        while (c.allocations[c.copies[ancestor].allocation].memory !=
+                   boundaryMemory &&
+               c.copies[ancestor].createdBy >= 0) {
+          const auto &creator = c.events[c.copies[ancestor].createdBy];
+          if (creator.kind != "transfer" || creator.task != task ||
+              creator.reads.size() != 1)
+            return reject(error, "task read reuses a destroyed local copy");
+          ancestor = creator.reads[0];
+        }
+      }
+      for (size_t i = 0; i < event; ++i)
+        if (c.events[i].kind == "transfer" && c.events[i].task == task)
+          for (size_t dep : a.tasks[task].dependencies)
+            if (dep >= computes.size() ||
+                std::find(c.events[i].dependencies.begin(),
+                          c.events[i].dependencies.end(),
+                          computes[dep]) == c.events[i].dependencies.end())
+              return reject(
+                  error, "input prefetch bypasses source completion barrier");
+    }
+  }
   return checkProgramGraphSource(a, c, error) && checkProgramGraph(c, error);
+}
+
+bool orbit::taskflow::planProgramDataOrganization(
+    const GenericAnalysis &a, const StaticConfig &target,
+    const ProgramDataOrganizationChoice &choice, ProgramCommunicationPlan &c,
+    std::string &error) {
+  return planDataOrganizationImpl(a, target, choice, {}, c, error);
+}
+bool orbit::taskflow::checkProgramDataOrganization(
+    const GenericAnalysis &a, const StaticConfig &target,
+    const ProgramDataOrganizationChoice &choice,
+    const ProgramCommunicationPlan &c, std::string &error) {
+  return checkDataOrganizationImpl(a, target, choice, {}, c, error);
+}
+bool orbit::taskflow::planPhysicalBoundaryDataOrganization(
+    const GenericAnalysis &a, const StaticConfig &target,
+    const ProgramDataOrganizationChoice &choice, llvm::StringRef boundaryMemory,
+    ProgramGraph &c, std::string &error) {
+  return planDataOrganizationImpl(a, target, choice, boundaryMemory, c, error);
+}
+bool orbit::taskflow::checkPhysicalBoundaryDataOrganization(
+    const GenericAnalysis &a, const StaticConfig &target,
+    const ProgramDataOrganizationChoice &choice, llvm::StringRef boundaryMemory,
+    const ProgramGraph &c, std::string &error) {
+  return checkDataOrganizationImpl(a, target, choice, boundaryMemory, c, error);
 }

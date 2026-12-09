@@ -3,8 +3,11 @@
 import fcntl
 import hashlib
 import importlib.util
+import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -20,9 +23,69 @@ def load(name, path):
 
 
 driver = load("cache_neutral_driver", HERE / "run-independent-r19-campaign-v2.py")
-fixtures = load("independent_fixtures", HERE / "test-independent-r19-campaign.py")
-fixtures.DRIVER = HERE / "run-independent-r19-campaign-v2.py"
-CampaignTests = fixtures.IndependentTests
+DRIVER = HERE / "run-independent-r19-campaign-v2.py"
+
+
+def record(path):
+    requested = Path(path).absolute()
+    resolved = requested.resolve(strict=True)
+    return {"file": str(resolved), "requested_file": str(requested),
+            "sha256": hashlib.sha256(resolved.read_bytes()).hexdigest()}
+
+
+class IndependentTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.dependency = self.root / "sealed.txt"
+        self.dependency.write_text("original")
+
+    def cohort(self, name, code=0, gate=0, script=None):
+        return {"name": name, "purpose": "training",
+                "command": [sys.executable, "-c", script or f"raise SystemExit({code})"],
+                "admission_command": [sys.executable, "-c", f"raise SystemExit({gate})"]}
+
+    def execute(self, rows):
+        manifest = {"schema": "orbit.qwen-r19-sealed-campaign.v1", "cohorts": rows,
+                    "dependencies": [record(self.dependency), record(DRIVER)],
+                    "independent_execution_policy": {
+                        "failure_policy": "continue-hardware-or-gate-failure-stop-on-seal-drift",
+                        "driver": record(DRIVER), "execution_order": [row["name"] for row in rows]}}
+        path = self.root / "campaign.json"
+        path.write_text(json.dumps(manifest))
+        output = self.root / "receipts"
+        result = subprocess.run([sys.executable, str(DRIVER), "--manifest", str(path),
+                                 "--manifest-sha256", record(path)["sha256"],
+                                 "--output", str(output)], capture_output=True, text=True)
+        return result, json.loads((output / "summary.json").read_text()), manifest, path
+
+    def test_multiple_failures_then_success_all_retained_and_nonzero(self):
+        result, receipts, manifest, path = self.execute([
+            self.cohort("hardware-fail", code=2), self.cohort("gate-fail", gate=3),
+            self.cohort("success")])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual([row["name"] for row in receipts], [row["name"] for row in manifest["cohorts"]])
+        self.assertEqual([row["included_in_prices"] for row in receipts], [False, False, True])
+        self.assertTrue(all(row["sealed_dependencies_unchanged"] for row in receipts))
+
+    def test_seal_drift_stops_before_gate_or_next_independent_cohort(self):
+        script = "from pathlib import Path; Path(" + repr(str(self.dependency)) + ").write_text('changed')"
+        result, receipts, _, _ = self.execute([
+            self.cohort("drift", script=script), self.cohort("never-start")])
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(len(receipts), 1)
+        self.assertFalse(receipts[0]["sealed_dependencies_unchanged"])
+        self.assertNotIn("admission_returncode", receipts[0])
+        self.assertFalse((self.root / "receipts/never-start.started.json").exists())
+        status = json.loads((self.root / "receipts/campaign-status.json").read_text())
+        self.assertTrue(status["stopped_on_seal_drift"])
+
+    def test_all_success_returns_zero(self):
+        result, receipts, _, _ = self.execute([self.cohort("ok1"), self.cohort("ok2")])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(all(row["included_in_prices"] for row in receipts))
+
 
 
 class CacheAdviceTests(unittest.TestCase):

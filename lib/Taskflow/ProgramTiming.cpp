@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <set>
 using namespace orbit::taskflow;
 namespace {
@@ -588,4 +589,200 @@ J orbit::taskflow::serializeProgramTiming(const ProgramTimingEvaluation &r) {
            {"all_physical_capacities_known", r.allPhysicalCapacitiesKnown},
            {"upper_bound_scope", "time/resource-only serialized work; capacity "
                                  "validity reported separately"}};
+}
+
+namespace {
+struct ScheduleInterval {
+  double start, end;
+  int64_t units;
+};
+int64_t schedulePeak(const std::vector<ScheduleInterval> &v) {
+  std::set<double> times;
+  for (auto &x : v) {
+    times.insert(x.start);
+    times.insert(x.end);
+  }
+  int64_t result = 0;
+  for (double t : times) {
+    int64_t count = 0;
+    for (auto &x : v)
+      if (x.start <= t && t < x.end) {
+        if (x.units < 0 || x.units > INT64_MAX - count)
+          return INT64_MAX;
+        count += x.units;
+      }
+    result = std::max(result, count);
+  }
+  return result;
+}
+} // namespace
+
+bool orbit::taskflow::scheduleStaticPlan(StaticPlan &p, const StaticConfig &c,
+                                         std::string &error) {
+  std::map<std::string, size_t> ids;
+  std::map<std::string, int64_t> capacities;
+  for (auto &r : c.resources)
+    capacities[r.id] = r.capacity;
+  for (size_t i = 0; i < p.events.size(); ++i)
+    if (!ids.emplace(p.events[i].id, i).second) {
+      error = "duplicate event";
+      return false;
+    }
+  std::set<std::string> scheduled;
+  std::map<std::string, std::vector<ScheduleInterval>> calendars;
+  double serialEnd = 0;
+  while (scheduled.size() < p.events.size()) {
+    StaticEvent *chosen = nullptr;
+    for (auto &e : p.events)
+      if (!scheduled.count(e.id)) {
+        bool ready = true;
+        for (auto &dep : e.dependsOn) {
+          if (!ids.count(dep)) {
+            error = "unknown event dependency";
+            return false;
+          }
+          if (!scheduled.count(dep))
+            ready = false;
+        }
+        if (ready) {
+          chosen = &e;
+          break;
+        }
+      }
+    if (!chosen) {
+      error = "cyclic execution event dependency";
+      return false;
+    }
+    auto &e = *chosen;
+    if (!valid(e.durationMs)) {
+      error = "unknown or invalid event cost";
+      return false;
+    }
+    double start = 0;
+    for (auto &d : e.dependsOn)
+      start = std::max(start, p.events[ids[d]].endMs);
+    if (c.assumptions.overlap == "forbid")
+      start = std::max(start, serialEnd);
+    for (auto &[r, n] : e.resourceDemands)
+      if (!capacities.count(r) || n <= 0 || n > capacities[r]) {
+        error = "event resource capacity exceeded";
+        return false;
+      }
+    for (;;) {
+      std::vector<double> conflicts;
+      if (e.durationMs > 0)
+        for (auto &[rid, n] : e.resourceDemands) {
+          auto &calendar = calendars[rid];
+          std::set<double> points{start};
+          for (auto &x : calendar) {
+            if (start < x.start && x.start < start + e.durationMs)
+              points.insert(x.start);
+            if (start < x.end && x.end < start + e.durationMs)
+              points.insert(x.end);
+          }
+          for (double t : points) {
+            int64_t used = 0;
+            for (auto &x : calendar)
+              if (x.start <= t && t < x.end) {
+                if (x.units > INT64_MAX - used) {
+                  error = "resource accounting overflow";
+                  return false;
+                }
+                used += x.units;
+              }
+            if (used > capacities[rid] - n) {
+              for (auto &x : calendar)
+                if (x.start <= t && t < x.end)
+                  conflicts.push_back(x.end);
+              break;
+            }
+          }
+        }
+      if (conflicts.empty())
+        break;
+      start = *std::min_element(conflicts.begin(), conflicts.end());
+    }
+    e.startMs = start;
+    e.endMs = start + e.durationMs;
+    if (!valid(e.endMs)) {
+      error = "schedule time overflow";
+      return false;
+    }
+    scheduled.insert(e.id);
+    serialEnd = std::max(serialEnd, e.endMs);
+    for (auto &[r, n] : e.resourceDemands)
+      calendars[r].push_back({e.startMs, e.endMs, n});
+  }
+  p.totals = {};
+  p.totals.makespanMs = serialEnd;
+  for (auto &e : p.events) {
+    if (e.kind == "region")
+      p.totals.regionWallMs += e.durationMs;
+    else if (e.kind == "compute")
+      p.totals.computeMs += e.durationMs;
+    else if (e.kind == "copy") {
+      p.totals.copyMs += e.durationMs;
+      if (e.bytes < 0 || e.bytes > INT64_MAX - p.totals.transferBytes) {
+        error = "transfer byte overflow";
+        return false;
+      }
+      p.totals.transferBytes += e.bytes;
+    } else if (e.kind == "convert")
+      p.totals.convertMs += e.durationMs;
+    else if (e.kind == "sync")
+      p.totals.syncMs += e.durationMs;
+    else {
+      error = "unknown event kind";
+      return false;
+    }
+  }
+  for (auto &m : c.memories) {
+    int64_t retained = 0, floor = 0;
+    std::vector<ScheduleInterval> temporary;
+    std::map<std::string, int64_t> scratchByEvent;
+    for (auto &a : p.allocations)
+      if (a.memory == m.id) {
+        if (a.bytes < 0) {
+          error = "negative allocation";
+          return false;
+        }
+        if (a.lifetime == "event") {
+          if (!ids.count(a.createdBy)) {
+            error = "unknown temporary owner";
+            return false;
+          }
+          auto &e = p.events[ids[a.createdBy]];
+          a.startMs = e.startMs;
+          a.endMs = e.endMs;
+          temporary.push_back({a.startMs, a.endMs, a.bytes});
+          if (a.bytes > INT64_MAX - scratchByEvent[a.createdBy]) {
+            error = "scratch byte overflow";
+            return false;
+          }
+          scratchByEvent[a.createdBy] += a.bytes;
+          floor = std::max(floor, scratchByEvent[a.createdBy]);
+        } else {
+          a.startMs = 0;
+          a.endMs = serialEnd;
+          if (a.bytes > INT64_MAX - retained) {
+            error = "allocation byte overflow";
+            return false;
+          }
+          retained += a.bytes;
+        }
+      }
+    auto scratch = std::max(schedulePeak(temporary), floor);
+    if (scratch == INT64_MAX || scratch > INT64_MAX - retained) {
+      error = "memory peak overflow";
+      return false;
+    }
+    auto total = retained + scratch;
+    p.totals.peakMemoryBytes[m.id] = total;
+    if (total > m.capacityBytes) {
+      error = "memory " + m.id + ": peak " + std::to_string(total) +
+              " exceeds capacity " + std::to_string(m.capacityBytes);
+      return false;
+    }
+  }
+  return true;
 }

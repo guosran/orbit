@@ -8,6 +8,8 @@
 #include "Taskflow/ProgramTargetBinding.h"
 #include "Taskflow/StaticMapping.h"
 #include "Taskflow/StructuredProgram.h"
+#include "Taskflow/TaskTiling.h"
+#include "Taskflow/TaskflowReplica.h"
 #include "TaskflowDialect/TaskflowDialect.h"
 #include "TaskflowDialect/TaskflowOps.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
@@ -1097,10 +1099,9 @@ bool arrangePhases(const GenericAnalysis &a, GenericMappingPlan &p,
     return false;
   for (auto &phase : p.phases)
     for (auto &r : phase.regions)
-      if (r.read && r.write)
-        return fail(
-            error,
-            "pointwise instance grouping excludes in-place/reduction updates");
+      if (r.read && r.write && a.storages[r.storage].role != "state")
+        return fail(error, "pointwise instance grouping requires explicit "
+                           "initialized state for read/modify/write");
   if (p.choices.grouping == "shape-major") {
     for (size_t begin = 0; begin < p.phases.size();) {
       size_t end = begin + 1;
@@ -1126,7 +1127,7 @@ bool arrangePhases(const GenericAnalysis &a, GenericMappingPlan &p,
     for (auto &phase : p.phases)
       byTask[phase.task].push_back(phase);
     std::map<size_t, ProgramResidencyGroup> scopes;
-    std::set<size_t> groupedTasks, retainedData;
+    std::set<size_t> groupedTasks;
     size_t previousEnd = 0;
     bool first = true;
     for (const auto &decision : decisions) {
@@ -1152,13 +1153,33 @@ bool arrangePhases(const GenericAnalysis &a, GenericMappingPlan &p,
       std::set<size_t> selected;
       for (auto storage : decision.retainedStorages) {
         if (storage >= a.storages.size() || !selected.insert(storage).second ||
-            !retainedData.insert(storage).second ||
             (a.storages[storage].role != "temporary" &&
-             a.storages[storage].role != "output" &&
-             a.storages[storage].role != "input"))
+             !isOutputStorageRole(a.storages[storage].role) &&
+             !isInputStorageRole(a.storages[storage].role)))
           return fail(error,
                       "retained data must be unique storage in one scope");
-        size_t writers = 0, readers = 0;
+        // Replicas can own disjoint rectangles of one source storage root.
+        // Retention is local to these actual accesses, not to the entire BO.
+        auto outsideDisjoint = [&](size_t task) {
+          for (const auto &outside : a.tasks[task].accesses) {
+            if (outside.storage != storage)
+              continue;
+            for (size_t member : decision.tasks)
+              for (const auto &inside : a.tasks[member].accesses) {
+                if (inside.storage != storage)
+                  continue;
+                bool separate = false;
+                for (size_t axis = 0; axis < outside.region.size(); ++axis)
+                  separate |=
+                      outside.region[axis].upper <= inside.region[axis].lower ||
+                      inside.region[axis].upper <= outside.region[axis].lower;
+                if (!separate)
+                  return false;
+              }
+          }
+          return true;
+        };
+        size_t writers = 0, readers = 0, writersInside = 0;
         bool writerInside = false;
         for (size_t task = 0; task < a.tasks.size(); ++task) {
           bool write = false, read = false;
@@ -1168,10 +1189,15 @@ bool arrangePhases(const GenericAnalysis &a, GenericMappingPlan &p,
               read |= access.read;
             }
           bool inside = llvm::is_contained(decision.tasks, task);
+          if (write && !inside && !outsideDisjoint(task))
+            return fail(error,
+                        "retained source rectangle overlaps an outside writer");
           writers += write;
           writerInside |= write && inside;
+          writersInside += write && inside;
           readers += read && inside;
-          if (read && !inside && a.storages[storage].role != "input" &&
+          if (read && !inside && !outsideDisjoint(task) &&
+              a.storages[storage].role != "input" &&
               std::find(p.orderedTasks.begin(), p.orderedTasks.end(), task) <
                   where)
             return fail(error,
@@ -1181,7 +1207,14 @@ bool arrangePhases(const GenericAnalysis &a, GenericMappingPlan &p,
           if (writers || readers < 2)
             return fail(error, "shared input retention needs immutable input "
                                "and multiple member readers");
-        } else if (writers != 1 || !writerInside || readers < 1)
+        } else if (a.storages[storage].role == "state") {
+          // Mutable source state starts with an authenticated initial version.
+          // All overlapping writers remain inside this source scope. Matching
+          // tile rectangles below keep RAW/WAR/WAW order local to each tile.
+          if (!writersInside || readers < 1)
+            return fail(error, "state retention requires all writers and a "
+                               "reader inside the source scope");
+        } else if (writersInside != 1 || !writerInside || readers < 1)
           return fail(error, "local retention needs one source producer and "
                              "internal consumers");
       }
@@ -1197,9 +1230,11 @@ bool arrangePhases(const GenericAnalysis &a, GenericMappingPlan &p,
           writers += write;
           readers += read;
         }
-        if (writers > 1)
-          return fail(error,
-                      "scope requires one task writer per logical storage");
+        if (writers > 1 &&
+            !(a.storages[storage].role == "state" && selected.count(storage)))
+          return fail(
+              error,
+              "multiple writers require explicitly retained source state");
         if (!selected.count(storage) && readers > 1 && writers)
           return fail(
               error,
@@ -1256,7 +1291,7 @@ bool arrangePhases(const GenericAnalysis &a, GenericMappingPlan &p,
       for (size_t i = 0; i < reference.size(); ++i)
         for (auto storage : decision.retainedStorages) {
           const GenericTileRegion *base = nullptr;
-          bool produced = a.storages[storage].role == "input";
+          bool produced = isInputStorageRole(a.storages[storage].role);
           for (auto task : decision.tasks)
             for (auto &r : byTask[task][i].regions)
               if (r.storage == storage) {
@@ -1291,7 +1326,7 @@ bool arrangePhases(const GenericAnalysis &a, GenericMappingPlan &p,
       for (auto storage : scope.retainedStorages) {
         if (a.storages[storage].role == "input")
           continue;
-        bool boundary = a.storages[storage].role == "output";
+        bool boundary = isOutputStorageRole(a.storages[storage].role);
         for (size_t task = 0; task < a.tasks.size(); ++task)
           if (!llvm::is_contained(scope.tasks, task))
             for (const auto &access : a.tasks[task].accesses)
@@ -1335,8 +1370,8 @@ bool arrangePhases(const GenericAnalysis &a, GenericMappingPlan &p,
         n /= d;
       for (auto d : r.sizes)
         n *= d;
-      bool import =
-          r.read && (!retained || a.storages[r.storage].role == "input");
+      bool import = r.read && (!retained ||
+                               isInputStorageRole(a.storages[r.storage].role));
       if (import && scope) {
         size_t begin = scope->beginPhase + (i - scope->beginPhase) /
                                                scope->tasks.size() *
@@ -1349,7 +1384,19 @@ bool arrangePhases(const GenericAnalysis &a, GenericMappingPlan &p,
       if (import)
         p.transfers.push_back(
             {r.storage, "host_to_l1", n, i, r.offsets, r.sizes});
-      if (r.write && (!retained || boundary))
+      bool exportValue = r.write && (!retained || boundary);
+      if (exportValue && retained && scope) {
+        size_t end = scope->beginPhase +
+                     ((i - scope->beginPhase) / scope->tasks.size() + 1) *
+                         scope->tasks.size();
+        // A contiguous tile group has no external observer between its tasks.
+        // Export only the final state version, after the group's last writer.
+        for (size_t later = i + 1; later < end; ++later)
+          for (const auto &next : p.phases[later].regions)
+            if (next.storage == r.storage && next.write)
+              exportValue = false;
+      }
+      if (exportValue)
         p.transfers.push_back(
             {r.storage, "l1_to_host", n, i, r.offsets, r.sizes});
     }
@@ -1532,7 +1579,7 @@ bool checkTileDomains(const GenericAnalysis &a, const GenericMappingPlan &p,
   std::vector<std::vector<std::vector<Interval>>> initialized(
       a.storages.size());
   for (size_t storage = 0; storage < a.storages.size(); ++storage)
-    if (a.storages[storage].role == "input") {
+    if (isInputStorageRole(a.storages[storage].role)) {
       std::vector<Interval> box;
       for (auto extent : a.storages[storage].shape)
         box.push_back({0, extent});
@@ -1703,6 +1750,13 @@ bool checkTileDomains(const GenericAnalysis &a, const GenericMappingPlan &p,
     auto &state = domains[phase.task];
     if (state.complete || phase.loops.size() != task.loops.size())
       return fail(error, "duplicate or incomplete iteration domain");
+    for (const auto &bound : phase.loops)
+      if (bound.loop < task.loops.size() &&
+          task.loops[bound.loop].loopCarried &&
+          (bound.lower != task.loops[bound.loop].lower ||
+           bound.upper != task.loops[bound.loop].upper))
+        return fail(error, "mapping splits a source recurrence without a "
+                           "scalar carry handoff");
     if (!state.begun) {
       for (const auto &loop : task.loops)
         state.next.push_back(loop.lower);
@@ -1713,8 +1767,9 @@ bool checkTileDomains(const GenericAnalysis &a, const GenericMappingPlan &p,
         const auto &loop = task.loops[l];
         int64_t iterations = (loop.upper - loop.lower - 1) / loop.step + 1;
         int64_t chunkIterations = (state.chunk[l] - 1) / loop.step + 1;
-        if (l < p.tileSizes.size() &&
-            chunkIterations != std::min(iterations, p.tileSizes[l]))
+        const auto &tiles = genericTaskTileSizes(p, phase.task);
+        if (l < tiles.size() &&
+            chunkIterations != std::min(iterations, tiles[l]))
           return fail(error,
                       "loop tile domain disagrees with explicit selection");
         if (chunkIterations < iterations) {
@@ -1966,21 +2021,22 @@ bool buildTiled(const GenericAnalysis &a, GenericMappingPlan &p,
   auto localInitializers = initializerCandidates(a);
   for (size_t ti : p.orderedTasks) {
     const auto &task = a.tasks[ti];
+    const auto &tiles = genericTaskTileSizes(p, ti);
     std::vector<int64_t> chunks;
     std::vector<bool> eligible;
     for (size_t l = 0; l < task.loops.size(); ++l) {
       const auto &loop = task.loops[l];
-      bool safe = true;
+      bool safe = !loop.loopCarried;
       for (const auto &access : task.accesses)
         safe &= loop.operation->isProperAncestor(access.operation);
       eligible.push_back(safe);
       int64_t count = (loop.upper - loop.lower - 1) / loop.step + 1;
-      if (l < p.tileSizes.size()) {
-        if (!safe && p.tileSizes[l] < count)
+      if (l < tiles.size()) {
+        if (!safe && tiles[l] < count)
           return fail(error, "requested loop tile would repeat source "
                              "initialization; distribute initialization first");
         if (safe)
-          count = std::min(count, p.tileSizes[l]);
+          count = std::min(count, tiles[l]);
       }
       chunks.push_back(count);
     }
@@ -2015,7 +2071,7 @@ bool buildTiled(const GenericAnalysis &a, GenericMappingPlan &p,
         }
       if (bytes <= p.capacityBytes)
         break;
-      if (!p.tileSizes.empty())
+      if (!tiles.empty())
         return fail(error, "explicit tile selection exceeds local capacity");
       size_t chosen = chunks.size();
       int64_t best = 1;
@@ -2039,7 +2095,7 @@ bool buildTiled(const GenericAnalysis &a, GenericMappingPlan &p,
       if (chunks[inner] < count)
         for (size_t outer = 0; outer < inner; ++outer)
           if (!disjointSlices(task, outer)) {
-            if (!p.tileSizes.empty() && chunks[outer] > 1)
+            if (!tiles.empty() && chunks[outer] > 1)
               return fail(error, "explicit tile selection reorders unproven "
                                  "dependent source iterations");
             chunks[outer] = 1;
@@ -2200,9 +2256,26 @@ void orbit::taskflow::collectGenericAllocations(
   if (p.strategy == "serial-tiled")
     stagePoolBytes(a, p, nullptr, nullptr, nullptr, &allocations);
   for (auto &allocation : allocations) {
-    allocation.addressing = allocation.memory == p.memoryBinding.hostMemory
-                                ? "region-addressed"
-                                : "reusable-slot";
+    bool partialResidentWrite =
+        p.strategy != "serial-tiled" &&
+        llvm::any_of(a.tasks, [&](const auto &task) {
+          return llvm::any_of(task.accesses, [&](const auto &access) {
+            if (access.storage != allocation.storage || !access.write)
+              return false;
+            const auto &shape = a.storages[allocation.storage].shape;
+            for (size_t axis = 0; axis < shape.size(); ++axis)
+              if (access.region[axis].lower != 0 ||
+                  access.region[axis].upper != shape[axis])
+                return true;
+            return false;
+          });
+        });
+    // Disjoint source writers address different offsets in one complete
+    // resident buffer. They do not recycle a tile pool at a common address.
+    allocation.addressing =
+        allocation.memory == p.memoryBinding.hostMemory || partialResidentWrite
+            ? "region-addressed"
+            : "reusable-slot";
     allocation.spatialOwner = memoryOwner(p, allocation.memory);
   }
 }
@@ -2341,6 +2414,9 @@ bool orbit::taskflow::checkGenericMapping(const GenericAnalysis &a,
   if ((p.strategy != "single-herd-resident" && p.strategy != "serial-tiled") ||
       p.bodyFingerprint != a.bodyFingerprint)
     return fail(e, "generic plan strategy/body identity mismatch");
+  if (hasTaskflowReplicaGroups(a.function->getParentOfType<ModuleOp>()))
+    return fail(e, "generic AIR requires a checked concurrent replica-group "
+                   "realization; serial execution is insufficient");
   if (!checkGenericMemory(p.memoryBinding, p.capacityBytes, e))
     return false;
   if (p.targetCapabilities.capacityBytes != p.capacityBytes ||
@@ -2373,6 +2449,18 @@ bool orbit::taskflow::checkGenericMapping(const GenericAnalysis &a,
       p.taskImplementations.size() != a.tasks.size())
     return fail(e, "missing program task scheduling/implementation coverage");
   std::vector<NativeTaskImplementationChoice> localImplementations;
+  std::vector<TaskTileChoice> localTiles;
+  if (!readTaskTileChoices(a.function->getParentOfType<ModuleOp>(),
+                           a.tasks.size(), localTiles, e))
+    return false;
+  if (localTiles.size() != p.taskTileSizes.size())
+    return fail(e, "task tile choices differ from source selection");
+  for (const auto &entry : localTiles) {
+    auto found = p.taskTileSizes.find(entry.task);
+    if (entry.sizes.size() != a.tasks[entry.task].loops.size() ||
+        found == p.taskTileSizes.end() || found->second != entry.sizes)
+      return fail(e, "task tile axes or sizes differ from source selection");
+  }
   if (!readNativeTaskImplementations(
           a.function->getParentOfType<mlir::ModuleOp>(), a.tasks.size(),
           localImplementations, e))
@@ -2450,6 +2538,16 @@ bool orbit::taskflow::checkGenericMapping(const GenericAnalysis &a,
       return fail(
           e, "program loop schedule lacks actual source independence proof");
     const auto &implementation = p.taskImplementations[task];
+    if (llvm::any_of(a.tasks[task].loops,
+                     [](const auto &loop) { return loop.loopCarried; })) {
+      if (implementation.kind != "scalar")
+        return fail(
+            e, "scalar carry cannot use an independent-lane implementation");
+      for (size_t axis = 0; axis < expected.size(); ++axis)
+        if (expected[axis] != axis)
+          return fail(e,
+                      "source recurrence requires original lexical loop order");
+    }
     if (implementation.task != task)
       return fail(e, "missing or duplicated source task implementation");
     if (implementation.kind == "scalar") {
@@ -2590,7 +2688,7 @@ bool orbit::taskflow::checkGenericMapping(const GenericAnalysis &a,
                          "input/output stream limits");
       }
   } else {
-    if (!p.phases.empty() || !p.tileSizes.empty() ||
+    if (!p.phases.empty() || !p.tileSizes.empty() || !p.taskTileSizes.empty() ||
         !p.retainedRegions.empty() || !p.fusedInitializerTasks.empty() ||
         !p.hardwareStages.empty() || !p.channelAllocations.empty())
       return fail(e, "resident strategy carries unexpected tile phases");
@@ -2601,16 +2699,16 @@ bool orbit::taskflow::checkGenericMapping(const GenericAnalysis &a,
           !transfers.emplace(t.storage, t.direction).second)
         return fail(e, "invalid/duplicate transfer or byte extent");
       auto &s = a.storages[t.storage];
-      if (!((s.role == "input" && t.direction == "host_to_l1") ||
-            (s.role == "output" && t.direction == "l1_to_host")))
+      if (!((isInputStorageRole(s.role) && t.direction == "host_to_l1") ||
+            (isOutputStorageRole(s.role) && t.direction == "l1_to_host")))
         return fail(e, "transfer boundary/role mismatch");
     }
     for (size_t i = 0; i < a.storages.size(); ++i) {
       auto &s = a.storages[i];
-      if (s.role == "input" && !orderOnlyInput(a, i) &&
+      if (isInputStorageRole(s.role) && !orderOnlyInput(a, i) &&
           !transfers.count({i, "host_to_l1"}))
         return fail(e, "missing input transfer");
-      if (s.role == "output" && !transfers.count({i, "l1_to_host"}))
+      if (isOutputStorageRole(s.role) && !transfers.count({i, "l1_to_host"}))
         return fail(e, "missing output transfer");
     }
   }
@@ -2967,7 +3065,9 @@ bool orbit::taskflow::collectGenericCostFeatures(const GenericAnalysis &source,
   f.values["mixed8_lane_coverage_exact"] = 1;
   for (size_t axis = 0; axis < 3; ++axis)
     f.values["source_max_loop_" + std::to_string(axis) + "_iterations"] = 0;
-  for (const auto &task : a.tasks)
+  for (size_t taskIndex = 0; taskIndex < a.tasks.size(); ++taskIndex) {
+    const auto &task = a.tasks[taskIndex];
+    const auto &tiles = genericTaskTileSizes(p, taskIndex);
     for (size_t axis = 0; axis < task.loops.size(); ++axis) {
       const auto &loop = task.loops[axis];
       f.values["all_source_loops_affine"] &=
@@ -2981,9 +3081,10 @@ bool orbit::taskflow::collectGenericCostFeatures(const GenericAnalysis &source,
             std::max(f.values["source_max_loop_" + std::to_string(axis) +
                               "_iterations"],
                      count);
-      if (axis < p.tileSizes.size() && count % p.tileSizes[axis])
+      if (axis < tiles.size() && count % tiles[axis])
         f.values["source_has_tile_tail"] = 1;
     }
+  }
   for (const auto &instance : p.communication.instances)
     if (instance.implementation == "scalar-product-vector-add-f32") {
       if (instance.lanes != 8)
@@ -3474,6 +3575,9 @@ bool orbit::taskflow::planGenericMapping(const GenericAnalysis &a,
   p = GenericMappingPlan{};
   p.bodyFingerprint = a.bodyFingerprint;
   auto module = a.function->getParentOfType<mlir::ModuleOp>();
+  if (hasTaskflowReplicaGroups(module))
+    return fail(e, "generic AIR has no checked concurrent replica-group "
+                   "realization");
   if (!readNativeMappingChoice(module, p.choices, e))
     return false;
   int64_t lanes = 1;
@@ -3489,8 +3593,8 @@ bool orbit::taskflow::planGenericMapping(const GenericAnalysis &a,
     if (implementation.getValue() != "scalar" &&
         implementation.getValue() != programMatrixImplementation) {
       auto attr = module->getAttrOfType<IntegerAttr>("orbit.vector_lanes");
-      if (!attr || attr.getInt() < 2 || attr.getInt() > 16 ||
-          (attr.getInt() & (attr.getInt() - 1)))
+      if (!attr || !attr.getType().isInteger(64) || attr.getInt() < 2 ||
+          attr.getInt() > 16 || (attr.getInt() & (attr.getInt() - 1)))
         return fail(
             e, "independent-lane-f32 requires power-of-two lanes in [2,16]");
       lanes = attr.getInt();
@@ -3586,9 +3690,10 @@ bool orbit::taskflow::planGenericMapping(const GenericAnalysis &a,
       return fail(e, "invalid static storage byte size");
     p.residentBytes += n;
     auto role = a.storages[i].role;
-    if ((role == "input" && !orderOnlyInput(a, i)) || role == "output")
-      p.transfers.push_back(
-          {i, role == "input" ? "host_to_l1" : "l1_to_host", n});
+    if (isInputStorageRole(role) && !orderOnlyInput(a, i))
+      p.transfers.push_back({i, "host_to_l1", n});
+    if (isOutputStorageRole(role))
+      p.transfers.push_back({i, "l1_to_host", n});
   }
   std::set<size_t> scheduled;
   while (scheduled.size() < a.tasks.size()) {
@@ -3624,6 +3729,16 @@ bool orbit::taskflow::planGenericMapping(const GenericAnalysis &a,
     p.tileSizes.assign(attr.asArrayRef().begin(), attr.asArrayRef().end());
     requestTiling = true;
   }
+  std::vector<TaskTileChoice> localTiles;
+  if (!readTaskTileChoices(a.function->getParentOfType<ModuleOp>(),
+                           a.tasks.size(), localTiles, e))
+    return false;
+  for (const auto &entry : localTiles) {
+    if (entry.sizes.size() != a.tasks[entry.task].loops.size())
+      return fail(e, "task tile sizes must name every analyzed source axis");
+    p.taskTileSizes.emplace(entry.task, entry.sizes);
+  }
+  requestTiling |= !localTiles.empty();
   if (cfg) {
     if (auto sizes = cfg->getArray("tile_sizes")) {
       p.tileSizes.clear();
@@ -4202,7 +4317,7 @@ orbit::taskflow::serializeGenericMapping(const GenericAnalysis &a,
     stagePoolBytes(a, p, &phasePeak);
   int64_t logicalBytes = 0, actualBytes = 0;
   for (const auto &storage : a.storages)
-    if (storage.role == "input" || storage.role == "output")
+    if (isInputStorageRole(storage.role) || isOutputStorageRole(storage.role))
       logicalBytes += storageBytes(storage);
   int64_t stagingCopyBytes = 0;
   for (const auto &transfer : p.transfers) {
@@ -4327,6 +4442,17 @@ orbit::taskflow::serializeGenericMapping(const GenericAnalysis &a,
       {"backend_internal_transport",
        "AIR compiler may add shim/L2 staging; final IR ledger required; not "
        "measured traffic"}};
+  if (!p.taskTileSizes.empty()) {
+    llvm::json::Array selected;
+    for (const auto &entry : p.taskTileSizes) {
+      llvm::json::Array sizes;
+      for (auto n : entry.second)
+        sizes.push_back(n);
+      selected.push_back(llvm::json::Object{{"task", int64_t(entry.first)},
+                                            {"sizes", std::move(sizes)}});
+    }
+    report["task_tile_sizes"] = std::move(selected);
+  }
   if (p.moduleWideChannelConversion)
     report["backend_legalization"] = llvm::json::Object{
         {"channel_conversion_scope", "module"},

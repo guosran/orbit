@@ -68,20 +68,9 @@ def main():
     checker('taskflow-heterogeneous-mapping-test')
     checker('taskflow-mechanism-cost-test', fixtures / 'heterogeneous.mlir')
     checker('taskflow-program-timing-test', fixtures / 'heterogeneous.mlir')
-    checker('taskflow-program-contrast-test', fixtures / 'broadcast.mlir')
-    checker('taskflow-sync-state-test')
-    checker('taskflow-sync-cost-test')
-    checker('taskflow-device-transfer-cost-test')
-    python('device-transfer-export', 'TaskflowGeneric/device_transfer_export_v15.py')
-    checker('taskflow-sync-boundary-mapping-test', fixtures / 'heterogeneous.mlir')
-    python('sync-boundary-export', 'TaskflowGeneric/sync_export_v14.py')
-    python('sync-observed-replay', 'TaskflowGeneric/sync_replay_v14.py', tool.parent / 'taskflow-sync-replay')
     python('heterogeneous-native-search', 'TaskflowGeneric/heterogeneous_search_v13.py')
     python('mechanism-export', 'TaskflowGeneric/mechanism_export_v13.py')
     python('program-graph', 'TaskflowAIR/program_graph_v11.py')
-    python('static-mapping', 'TaskflowMapping/cpp_differential.py')
-    python('static-regions', 'TaskflowMapping/regions.py')
-    python('search-preferences', 'TaskflowMapping/search_preferences.py')
     python('search-contract', 'TaskflowValidation/search_contract.py')
     python('memory-architecture', 'TaskflowAIR/memory_architecture_v10.py')
     python('data-policy', 'TaskflowAIR/data_organization_v8.py')
@@ -91,11 +80,9 @@ def main():
            '--source', fixtures / 'reuse-interleaved-v20.mlir',
            '--config', CORE_ROOT / 'test/TaskflowGeneric/reuse-assumptions-v21.json',
            '--tile-m', '12', '--tile-n', '136')
-    if args.amoeba_tool:
-        python('original-native-search', 'TaskflowMapping/native_search.py', tool,
-               '--amoeba-tool', args.amoeba_tool.resolve())
     if args.air_tool:
         air = args.air_tool.resolve()
+        python('air-aie-semantics', 'TaskflowAIR/aie_semantic_execution_regressions.py', air)
         python('air-program-graph-backend', 'TaskflowAIR/program_graph_backend_v11.py', air)
         python('air-lowering', 'TaskflowAIR/lowering.py', air, '--air-opt', args.air_opt)
         python('air-tiling', 'TaskflowAIR/tiling.py', air, '--air-opt', args.air_opt)

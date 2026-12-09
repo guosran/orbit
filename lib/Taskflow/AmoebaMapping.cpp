@@ -105,9 +105,9 @@ bool contract(const GenericAnalysis &source, const AmoebaTargetContract &target,
       if (from != to)
         link(endpoint(from), endpoint(to), "intertask.network", false);
   for (const auto &storage : source.storages) {
-    if (storage.role == "input")
+    if (isInputStorageRole(storage.role))
       config.assumptions.initialLocations[storage.id] = "external.memory";
-    if (storage.role == "output")
+    if (isOutputStorageRole(storage.role))
       config.assumptions.outputLocations[storage.id] = "external.memory";
   }
   return true;

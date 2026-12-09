@@ -1,0 +1,710 @@
+{
+  "all_owners_drained": true,
+  "all_six_arms_passed": true,
+  "comparison": {
+    "bytes": 2877,
+    "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/results/complete.json",
+    "sha256": "d805b28f42e3abdf7d574b8fe845c9f1c1f481f0c5dfcf1e5419ea817ed5f701"
+  },
+  "compile_outer_wall_note": "not separately measured; do not infer from mtime or sum nested proof timings",
+  "compile_outer_wall_seconds": null,
+  "compile_phase": {
+    "bytes": 13323,
+    "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/native-cache/compile-phase.json",
+    "sha256": "228d6375d1e28ad959acb923d0f26f43b5198546eb77b83aa84e4e700a5dd4c4"
+  },
+  "handoff_utc": "2026-12-02T09:19:51.453075+00:00",
+  "heavy_CPU_NPU_window_released": true,
+  "independent_array_audit_pending": true,
+  "new_compile_count": 10,
+  "new_compile_proofs": [
+    {
+      "candidate": {
+        "l1_m": 16,
+        "l1_n": 64,
+        "l2_k": 32,
+        "replica_m": 4,
+        "replica_n": 4,
+        "right_layout": "column-major"
+      },
+      "compile_ns": 5144381396,
+      "geometry": [
+        512,
+        11008,
+        2048,
+        512,
+        11008,
+        2048,
+        64,
+        256
+      ],
+      "proof": {
+        "bytes": 345685,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/native-cache/22ffceb69637ad5e1d7ae40f6fe5f619baf07119575fc9737e644decafa47fe2/precision-proof.json",
+        "sha256": "0c42d0d6877d2ee362ae59dff46b5e03ef22475f558ea333fccbfa78b139d30b"
+      }
+    },
+    {
+      "candidate": {
+        "l1_m": 16,
+        "l1_n": 32,
+        "l2_k": 32,
+        "replica_m": 4,
+        "replica_n": 4,
+        "right_layout": "column-major"
+      },
+      "compile_ns": 5203728355,
+      "geometry": [
+        256,
+        2048,
+        2048,
+        256,
+        2048,
+        2048,
+        64,
+        128
+      ],
+      "proof": {
+        "bytes": 345551,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/native-cache/4581bf033abd2e5cecabf2557a5feef947a497775dd8c6d6b7e378153ac8501f/precision-proof.json",
+        "sha256": "543e90fa6aa7b8c18612462ca1b19d28de0cecf4f8af388ab490bf917dcb55df"
+      }
+    },
+    {
+      "candidate": {
+        "l1_m": 16,
+        "l1_n": 32,
+        "l2_k": 256,
+        "replica_m": 4,
+        "replica_n": 8,
+        "right_layout": "column-major"
+      },
+      "compile_ns": 5541130610,
+      "geometry": [
+        512,
+        11008,
+        2048,
+        512,
+        11008,
+        2048,
+        64,
+        256
+      ],
+      "proof": {
+        "bytes": 345686,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/native-cache/5c37f0364ad2f90de67ec4a7fde5c56e751943b27074805f7d3d23509fef17c2/precision-proof.json",
+        "sha256": "993766232217dc48318bd031142c2a651c286f383441efb1fd64d35c8f528a3f"
+      }
+    },
+    {
+      "candidate": {
+        "l1_m": 16,
+        "l1_n": 32,
+        "l2_k": 32,
+        "replica_m": 4,
+        "replica_n": 4,
+        "right_layout": "column-major"
+      },
+      "compile_ns": 5214685700,
+      "geometry": [
+        256,
+        256,
+        2048,
+        256,
+        256,
+        2048,
+        64,
+        128
+      ],
+      "proof": {
+        "bytes": 345549,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/native-cache/656f7005dad5da15f25f05b684ad9f7285230da60e4be22d74f58a8b1c41d149/precision-proof.json",
+        "sha256": "b9195490ce5f7424b47a59437d10653d721f4ef35bd3f6d235846fbb42865145"
+      }
+    },
+    {
+      "candidate": {
+        "l1_m": 16,
+        "l1_n": 64,
+        "l2_k": 32,
+        "replica_m": 4,
+        "replica_n": 4,
+        "right_layout": "column-major"
+      },
+      "compile_ns": 5155778211,
+      "geometry": [
+        256,
+        11008,
+        2048,
+        256,
+        11008,
+        2048,
+        64,
+        256
+      ],
+      "proof": {
+        "bytes": 345685,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/native-cache/a1dab4b77cca326dd9f027c7371646a1f639c97fd5a4bfe6a3e4322cd352fb76/precision-proof.json",
+        "sha256": "6f47762a3000cbdad4eceb205fee0bacc2f47f671fb7cb30f2ed536fc167b562"
+      }
+    },
+    {
+      "candidate": {
+        "l1_m": 16,
+        "l1_n": 16,
+        "l2_k": 32,
+        "replica_m": 4,
+        "replica_n": 4,
+        "right_layout": "column-major"
+      },
+      "compile_ns": 5088834084,
+      "geometry": [
+        512,
+        2048,
+        11008,
+        512,
+        2048,
+        11008,
+        64,
+        64
+      ],
+      "proof": {
+        "bytes": 345685,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/native-cache/c7db6c876a8f488bef2b5c802dd284f27cd3c4a2f0dd3c729acd3414ff9f4492/precision-proof.json",
+        "sha256": "9d9570bb889e33accddb3fdaff1a277fbe3cc5d2583627ff7bd73e283c0408b6"
+      }
+    },
+    {
+      "candidate": {
+        "l1_m": 16,
+        "l1_n": 32,
+        "l2_k": 256,
+        "replica_m": 4,
+        "replica_n": 8,
+        "right_layout": "column-major"
+      },
+      "compile_ns": 5422721914,
+      "geometry": [
+        256,
+        11008,
+        2048,
+        256,
+        11008,
+        2048,
+        64,
+        256
+      ],
+      "proof": {
+        "bytes": 345686,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/native-cache/cb656d7a4cef8285547a1bc86dd8342312ccc3ecb804905e8fc2a733fff91942/precision-proof.json",
+        "sha256": "a6c2caf44cd2008f411805e3d2e23c399128486e4aa34f7242ea63575c209d92"
+      }
+    },
+    {
+      "candidate": {
+        "l1_m": 16,
+        "l1_n": 32,
+        "l2_k": 32,
+        "replica_m": 4,
+        "replica_n": 4,
+        "right_layout": "column-major"
+      },
+      "compile_ns": 5107206489,
+      "geometry": [
+        512,
+        2048,
+        2048,
+        512,
+        2048,
+        2048,
+        64,
+        128
+      ],
+      "proof": {
+        "bytes": 345551,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/native-cache/cc11625cbd01fdb910c27cee794200ed28952430d2f4c818c2dcd8ded15a3356/precision-proof.json",
+        "sha256": "73f8c2b94530a56069fe305c968222a54a0303c2b1fa66d3bee1bbfcd3a5d238"
+      }
+    },
+    {
+      "candidate": {
+        "l1_m": 16,
+        "l1_n": 32,
+        "l2_k": 32,
+        "replica_m": 4,
+        "replica_n": 4,
+        "right_layout": "column-major"
+      },
+      "compile_ns": 5105835002,
+      "geometry": [
+        512,
+        256,
+        2048,
+        512,
+        256,
+        2048,
+        64,
+        128
+      ],
+      "proof": {
+        "bytes": 345549,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/native-cache/cfd278c561fcc56afa3a23affd026471b724eb5a69b98f473542b2716351a329/precision-proof.json",
+        "sha256": "7fc74ff6157cd2c22f86fe4a4d6c07cb3eefc0d79e70c79210a082cefcf1d4c3"
+      }
+    },
+    {
+      "candidate": {
+        "l1_m": 16,
+        "l1_n": 16,
+        "l2_k": 32,
+        "replica_m": 4,
+        "replica_n": 4,
+        "right_layout": "column-major"
+      },
+      "compile_ns": 8951875374,
+      "geometry": [
+        256,
+        2048,
+        11008,
+        256,
+        2048,
+        11008,
+        64,
+        64
+      ],
+      "proof": {
+        "bytes": 345685,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/native-cache/e567b603873bdc4a8f0b4d279d512cd4da109299e1602edaf057e03da6942fb9/precision-proof.json",
+        "sha256": "73cf88b4199f06d78ee70fa919ee99e5518bf587e5861f705a4a6035c9bee856"
+      }
+    }
+  ],
+  "no_stable_speedup_claim": true,
+  "npu_lease_reacquired_nonblocking": true,
+  "observed_campaign_wall": {
+    "elapsed_seconds": 731.197364512831,
+    "end_monotonic_seconds": 4827469.78045508,
+    "scope": "precompile resource snapshot through final six-arm completion and lease verification, includes coordination, static reads and waits; excludes earlier code/tokenization/intent preparation; not pure compile/model time",
+    "start_monotonic_seconds": 4826738.583090567,
+    "start_origin": "actual resource_watch.snapshot before no-model compilation recorded in tool output"
+  },
+  "request": {
+    "bytes": 937022,
+    "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/request.json",
+    "sha256": "a7ec953c9a240f976b773605dd117e08e33cf544ba0b08fe376e1844ba2159aa"
+  },
+  "rows": [
+    {
+      "all_owners_drained": true,
+      "arm": "cpu",
+      "complete": {
+        "bytes": 497255,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/results/128/cpu/complete.json",
+        "sha256": "bfbd83db96798a8bedc20c21deeb6669f2fe747ea4829a3060d83185eb74b630"
+      },
+      "durations_ns": [
+        803575691,
+        820054319,
+        790628426,
+        819384356,
+        817628279,
+        812632785,
+        826324011
+      ],
+      "fresh_available_bytes": 9317781504,
+      "guard_required_bytes": 8319410640,
+      "input_tokens": 128,
+      "last_stage_receipt_total_ns": 61107034990,
+      "measurement": {
+        "bytes": 2103,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/results/128/cpu/measurement.json",
+        "sha256": "a4ed3e131a20e33ba8348e7b342029952730770779cc55cebe09e7d44d6daf9a"
+      },
+      "median_ms": 817.628279,
+      "memory_admission": {
+        "bytes": 893,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/results/128/cpu/memory-admission.json",
+        "sha256": "88a74484215ddde737fd108732a8ed294c49a1b6598e2d887b6ae511d3eac88e"
+      },
+      "model_native_launches": 0,
+      "qualification_native_launches": 0,
+      "source_verifications": [
+        {
+          "bytes_hashed": 8345204022,
+          "complete": true,
+          "elapsed_ns": 25268888538,
+          "files": 3935,
+          "stage": "before"
+        },
+        {
+          "bytes_hashed": 8345204022,
+          "complete": true,
+          "elapsed_ns": 10824859112,
+          "files": 3935,
+          "stage": "after"
+        }
+      ],
+      "stage_ns": {
+        "adapter_install_and_qualification": 19130,
+        "complete_warmup": 812031430,
+        "formal_complete_forward": 5707114045,
+        "four_complete_candidate_captures": 4207234956,
+        "fresh_CPU_reference": 10614238871,
+        "memory_and_original_model_load": 2666440863,
+        "post_timing_73_output_gate": 22561585,
+        "source_after": 10826419803,
+        "source_before": 25268902847
+      },
+      "stages": {
+        "bytes": 428,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/results/128/cpu/stages.json",
+        "sha256": "3e45bea4004e11bf407330c9acb838124878a576f1141e46bfc8766e5d1a23d1"
+      },
+      "tokens_per_second": 156.55035825882925
+    },
+    {
+      "all_owners_drained": true,
+      "arm": "npu",
+      "complete": {
+        "bytes": 511790,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/results/128/npu/complete.json",
+        "sha256": "6d5ba0b18605b04a63b8ec773ed9edd38708d9b64230c25c5d703ece841e27a5"
+      },
+      "durations_ns": [
+        1395497710,
+        1341392834,
+        1358601634,
+        1331918373,
+        1365163400,
+        1333223339,
+        1332456079
+      ],
+      "fresh_available_bytes": 9390153728,
+      "guard_required_bytes": 8482529744,
+      "input_tokens": 128,
+      "last_stage_receipt_total_ns": 47754775023,
+      "measurement": {
+        "bytes": 7740,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/results/128/npu/measurement.json",
+        "sha256": "b1ce2391c6749e83b1dd5dfbe1c740f84fb9ee43f095c5a6f492606be7edaa7c"
+      },
+      "median_ms": 1341.392834,
+      "memory_admission": {
+        "bytes": 2288,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/results/128/npu/memory-admission.json",
+        "sha256": "756a7ca66696b57460082e45953463b1dbf9d00bccd279d91949d9b67f43d003"
+      },
+      "model_native_launches": 3024,
+      "qualification_native_launches": 72,
+      "source_verifications": [
+        {
+          "bytes_hashed": 8345204022,
+          "complete": true,
+          "elapsed_ns": 9847386733,
+          "files": 3935,
+          "stage": "before"
+        },
+        {
+          "bytes_hashed": 8345204022,
+          "complete": true,
+          "elapsed_ns": 10197581877,
+          "files": 3935,
+          "stage": "after"
+        }
+      ],
+      "stage_ns": {
+        "adapter_install_and_qualification": 284823459,
+        "complete_warmup": 1350875587,
+        "formal_complete_forward": 9483396630,
+        "four_complete_candidate_captures": 8528842582,
+        "fresh_CPU_reference": 3666024164,
+        "memory_and_original_model_load": 2849096577,
+        "post_timing_73_output_gate": 31364304,
+        "source_after": 10202294499,
+        "source_before": 9847400412
+      },
+      "stages": {
+        "bytes": 431,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/results/128/npu/stages.json",
+        "sha256": "a096fae206b7739d4066fdfdfd1ad6ee87aeb3f8e670368a1acc88cfb3c4466d"
+      },
+      "tokens_per_second": 95.42320247701576
+    },
+    {
+      "all_owners_drained": true,
+      "arm": "cpu",
+      "complete": {
+        "bytes": 498630,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/results/256/cpu/complete.json",
+        "sha256": "aac2ee99947c093efd99261a23db77e04218d61ae41ed5fafe8bb0bd0f9c95e5"
+      },
+      "durations_ns": [
+        1490587977,
+        1551321456,
+        1514408360,
+        1547954681,
+        1524879799,
+        1553014664,
+        1558292812
+      ],
+      "fresh_available_bytes": 8666750976,
+      "guard_required_bytes": 8319410640,
+      "input_tokens": 256,
+      "last_stage_receipt_total_ns": 58393129129,
+      "measurement": {
+        "bytes": 2118,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/results/256/cpu/measurement.json",
+        "sha256": "a8b443db5028cf158b43f5308c56873fab77859c29edb53df81d5fd5b3aaf2ed"
+      },
+      "median_ms": 1547.954681,
+      "memory_admission": {
+        "bytes": 893,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/results/256/cpu/memory-admission.json",
+        "sha256": "aa0eaf4bf3157e8157607713d26532f56fb246dfd44bea342eeed352d8110e38"
+      },
+      "model_native_launches": 0,
+      "qualification_native_launches": 0,
+      "source_verifications": [
+        {
+          "bytes_hashed": 8345204022,
+          "complete": true,
+          "elapsed_ns": 10059318650,
+          "files": 3935,
+          "stage": "before"
+        },
+        {
+          "bytes_hashed": 8345204022,
+          "complete": true,
+          "elapsed_ns": 11929032586,
+          "files": 3935,
+          "stage": "after"
+        }
+      ],
+      "stage_ns": {
+        "adapter_install_and_qualification": 25510,
+        "complete_warmup": 1618273170,
+        "formal_complete_forward": 10760094677,
+        "four_complete_candidate_captures": 7182926306,
+        "fresh_CPU_reference": 12583874983,
+        "memory_and_original_model_load": 2852788679,
+        "post_timing_73_output_gate": 26056877,
+        "source_after": 11930441171,
+        "source_before": 10059331709
+      },
+      "stages": {
+        "bytes": 430,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/results/256/cpu/stages.json",
+        "sha256": "ee5d1189615c9de473d1d0df1a23604a8a08f14351452f48834eccdd9162b466"
+      },
+      "tokens_per_second": 165.37951862687638
+    },
+    {
+      "all_owners_drained": true,
+      "arm": "npu",
+      "complete": {
+        "bytes": 513192,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/results/256/npu/complete.json",
+        "sha256": "590c855b05dc3c19fbb10b1cb4f2b91273de6194564ad7df2d0d75ff22b1d377"
+      },
+      "durations_ns": [
+        2190532369,
+        2246514966,
+        2202196376,
+        2180500849,
+        2284581393,
+        2178843581,
+        2169405017
+      ],
+      "fresh_available_bytes": 8914751488,
+      "guard_required_bytes": 8500945360,
+      "input_tokens": 256,
+      "last_stage_receipt_total_ns": 89943201064,
+      "measurement": {
+        "bytes": 7747,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/results/256/npu/measurement.json",
+        "sha256": "607a9b8c88e38c13ec78a10c7c744cca8224a803e2e5780212a94941edc559ee"
+      },
+      "median_ms": 2190.532369,
+      "memory_admission": {
+        "bytes": 2290,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/results/256/npu/memory-admission.json",
+        "sha256": "321a26ff6e0b7b89c04ec83a18949e110a595c4a6768db63f74e4b1a7283d41a"
+      },
+      "model_native_launches": 3024,
+      "qualification_native_launches": 72,
+      "source_verifications": [
+        {
+          "bytes_hashed": 8345204022,
+          "complete": true,
+          "elapsed_ns": 33773188580,
+          "files": 3935,
+          "stage": "before"
+        },
+        {
+          "bytes_hashed": 8345204022,
+          "complete": true,
+          "elapsed_ns": 10351046603,
+          "files": 3935,
+          "stage": "after"
+        }
+      ],
+      "stage_ns": {
+        "adapter_install_and_qualification": 249785115,
+        "complete_warmup": 2214099189,
+        "formal_complete_forward": 15485484676,
+        "four_complete_candidate_captures": 12117825337,
+        "fresh_CPU_reference": 6262161865,
+        "memory_and_original_model_load": 2980864159,
+        "post_timing_73_output_gate": 34235953,
+        "source_after": 10352411779,
+        "source_before": 33773206539
+      },
+      "stages": {
+        "bytes": 434,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/results/256/npu/stages.json",
+        "sha256": "12b4f918bdc335b292772d79a0964f382eb17497fda7bf7007daa4108eb9be09"
+      },
+      "tokens_per_second": 116.86656797354999
+    },
+    {
+      "all_owners_drained": true,
+      "arm": "cpu",
+      "complete": {
+        "bytes": 498977,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/results/512/cpu/complete.json",
+        "sha256": "fcd019680a33911ca85b636ceed3d7716477fd8e629c6e4dbbe6f988bcae655d"
+      },
+      "durations_ns": [
+        3292814302,
+        3624487486,
+        3230809264,
+        3225719871,
+        3297732828,
+        3207109487,
+        3211263833
+      ],
+      "fresh_available_bytes": 9450663936,
+      "guard_required_bytes": 8319410640,
+      "input_tokens": 512,
+      "last_stage_receipt_total_ns": 78829697888,
+      "measurement": {
+        "bytes": 2118,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/results/512/cpu/measurement.json",
+        "sha256": "23084d79b93779ae53f1699f68def11b275b905e93b0f5e1ffe86c47951e34e3"
+      },
+      "median_ms": 3230.809264,
+      "memory_admission": {
+        "bytes": 893,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/results/512/cpu/memory-admission.json",
+        "sha256": "6228158539ba4eb80713bc5907575fa7848085567063f5fc06dcc63ab7933463"
+      },
+      "model_native_launches": 0,
+      "qualification_native_launches": 0,
+      "source_verifications": [
+        {
+          "bytes_hashed": 8345204022,
+          "complete": true,
+          "elapsed_ns": 10184034116,
+          "files": 3935,
+          "stage": "before"
+        },
+        {
+          "bytes_hashed": 8345204022,
+          "complete": true,
+          "elapsed_ns": 10052644220,
+          "files": 3935,
+          "stage": "after"
+        }
+      ],
+      "stage_ns": {
+        "adapter_install_and_qualification": 28039,
+        "complete_warmup": 3239060337,
+        "formal_complete_forward": 23115286725,
+        "four_complete_candidate_captures": 14045028807,
+        "fresh_CPU_reference": 14032948761,
+        "memory_and_original_model_load": 2691780744,
+        "post_timing_73_output_gate": 31934120,
+        "source_after": 10053956797,
+        "source_before": 10184046686
+      },
+      "stages": {
+        "bytes": 431,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/results/512/cpu/stages.json",
+        "sha256": "3551a29185dbcefb7179fcb988282b97eb87aa2dcaf3be3424762b659e0b065e"
+      },
+      "tokens_per_second": 158.47422678431442
+    },
+    {
+      "all_owners_drained": true,
+      "arm": "npu",
+      "complete": {
+        "bytes": 513522,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/results/512/npu/complete.json",
+        "sha256": "d53c6606285fdc57886fb5cc707d0d8176b53150808b790d114c791c6d5e4382"
+      },
+      "durations_ns": [
+        3642617057,
+        3695726618,
+        3604937092,
+        3661420558,
+        3662987837,
+        3586516573,
+        16936244454
+      ],
+      "fresh_available_bytes": 8847294464,
+      "guard_required_bytes": 8537776592,
+      "input_tokens": 512,
+      "last_stage_receipt_total_ns": 108974210781,
+      "measurement": {
+        "bytes": 7760,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/results/512/npu/measurement.json",
+        "sha256": "c1fa3d8d62921e36fe66f45533fb75610b6ba7d0a139b773c8f810d5cc415f57"
+      },
+      "median_ms": 3661.420558,
+      "memory_admission": {
+        "bytes": 2290,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/results/512/npu/memory-admission.json",
+        "sha256": "ea8db48030594891ba1138d422e42a4de1d04e1efee3980549169baaea1e71c3"
+      },
+      "model_native_launches": 3024,
+      "qualification_native_launches": 72,
+      "source_verifications": [
+        {
+          "bytes_hashed": 8345204022,
+          "complete": true,
+          "elapsed_ns": 11117111312,
+          "files": 3935,
+          "stage": "before"
+        },
+        {
+          "bytes_hashed": 8345204022,
+          "complete": true,
+          "elapsed_ns": 12697405518,
+          "files": 3935,
+          "stage": "after"
+        }
+      ],
+      "stage_ns": {
+        "adapter_install_and_qualification": 281470071,
+        "complete_warmup": 3695150992,
+        "formal_complete_forward": 38841997750,
+        "four_complete_candidate_captures": 23755781891,
+        "fresh_CPU_reference": 13571238473,
+        "memory_and_original_model_load": 3009599832,
+        "post_timing_73_output_gate": 72704879,
+        "source_after": 12700735455,
+        "source_before": 11117124111
+      },
+      "stages": {
+        "bytes": 436,
+        "path": "/home/shiran/project/orbit/artifacts/qwen-prefill-length-control-v1/results/512/npu/stages.json",
+        "sha256": "e0de169c88e5d7e871b13cba771960bade13351fdb7e63c8db64e501c3da67d7"
+      },
+      "tokens_per_second": 139.83643558271626
+    }
+  ],
+  "schema": "orbit.qwen-prefill-length-execution-handoff.v1",
+  "source_commit": "aaeeb2a6",
+  "source_identity": "47cf3f98b119e68d55af76fbb9bf78ea4c5401b4940c1818c0f46dbdf9d16335",
+  "status": "passed"
+}

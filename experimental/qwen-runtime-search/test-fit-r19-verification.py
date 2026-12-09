@@ -6,7 +6,7 @@ import tempfile
 
 
 def main():
-    path=Path(__file__).with_name('fit-r19-catalogue.py')
+    path=Path(__file__).with_name('fit-r19-catalogue-v2.py')
     spec=importlib.util.spec_from_file_location('fit_verification_fixture',path)
     fit=importlib.util.module_from_spec(spec);spec.loader.exec_module(fit)
     with tempfile.TemporaryDirectory(prefix='orbit-r19-verifier-test-') as directory:

@@ -30,7 +30,7 @@ struct HeterogeneousMappingPlan {
 };
 struct HeterogeneousRegionArgument {
   size_t parentStorage = 0, childArgument = 0, childStorage = 0;
-  std::string role;       // input/output; no alias or inout ABI in this adapter
+  std::string role;       // input/output/state; state has one shared ABI root
   bool orderOnly = false; // input identity with no actual region access
   int64_t inputCopy = -1, outputCopy = -1; // parent graph copy identities
 };

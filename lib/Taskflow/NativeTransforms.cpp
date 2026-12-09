@@ -1,6 +1,7 @@
 #include "Taskflow/NativeTransforms.h"
 #include "Taskflow/GenericAnalysis.h"
 #include "Taskflow/GenericMapping.h"
+#include "Taskflow/TaskTiling.h"
 #include "TaskflowDialect/TaskflowOps.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -510,6 +511,12 @@ bool orbit::taskflow::distributeNativeInitialization(ModuleOp module,
   std::map<Operation *, NativeTaskImplementationChoice> selections;
   for (const auto &entry : previous)
     selections[before.tasks[entry.task].operation] = entry;
+  std::vector<TaskTileChoice> previousTiles;
+  if (!readTaskTileChoices(module, before.tasks.size(), previousTiles, error))
+    return false;
+  std::map<Operation *, std::vector<int64_t>> tileSelections;
+  for (const auto &entry : previousTiles)
+    tileSelections[before.tasks[entry.task].operation] = entry.sizes;
   SmallVector<mlir::taskflow::TaskflowTaskOp> tasks;
   module.walk([&](mlir::taskflow::TaskflowTaskOp t) { tasks.push_back(t); });
   for (auto task : tasks) {
@@ -621,6 +628,13 @@ bool orbit::taskflow::distributeNativeInitialization(ModuleOp module,
     module->setAttr(
         "orbit.generated_initializer_tasks",
         Builder(module.getContext()).getDenseI64ArrayAttr(initializerIndices));
+  std::vector<TaskTileChoice> expandedTiles;
+  for (size_t task = 0; task < after.tasks.size(); ++task) {
+    auto selected = tileSelections.find(after.tasks[task].operation);
+    if (selected != tileSelections.end())
+      expandedTiles.push_back({task, selected->second});
+  }
   return setNativeTaskImplementations(module, after.tasks.size(), expanded,
-                                      error);
+                                      error) &&
+         setTaskTileChoices(module, after.tasks.size(), expandedTiles, error);
 }

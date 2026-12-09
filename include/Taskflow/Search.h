@@ -3,6 +3,7 @@
 #include "Taskflow/GenericMapping.h"
 #include "Taskflow/ProgramSearch.h"
 #include "Taskflow/StructuredProgram.h"
+#include "Taskflow/TaskTiling.h"
 #include <algorithm>
 #include <array>
 #include <functional>
@@ -79,6 +80,8 @@ struct SearchAction {
       -1; // -1 unchanged, 0 single command, >0 program fission
   std::string backendAction;
   std::vector<int64_t> backendParameters;
+  // Optional task-local source-axis tiles; never rewrites other task entries.
+  std::optional<TaskTileChoice> taskTile;
 };
 // Target recommendations affect proposals only, never semantic legality.
 struct SearchPreferences {
@@ -89,6 +92,12 @@ struct SearchPreferences {
 std::vector<SearchAction> generateNativeTileActions(
     const GenericAnalysis &, const std::array<int64_t, 3> &current,
     const GenericTargetCapabilities &, const SearchPreferences &, size_t limit);
+// One deterministic page over every task/axis stream. The domain includes
+// every positive extent; whole-source and target-aligned proposals come first.
+// The round is one-based and part of search replay/cache identity.
+std::vector<SearchAction> generateNativeTaskTileActions(
+    const GenericAnalysis &, llvm::ArrayRef<TaskTileChoice> current,
+    const GenericTargetCapabilities &, uint64_t round, size_t pageSlots);
 std::vector<SearchAction> generateSearchActions(const Program &,
                                                 const SearchPreferences & = {});
 std::string canonicalSearchIdentity(const Program &);

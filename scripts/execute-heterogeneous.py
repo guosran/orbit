@@ -11,6 +11,7 @@ import argparse
 import ctypes
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -20,6 +21,9 @@ import time
 
 RUNTIME = "orbit.serial-prepared-typed-native-wait2.v32"
 SOURCE_SHA = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+# A failed wait is not proof that hardware stopped using any program owner.
+# Retain the complete prepared program, including its run, until process exit.
+_QUARANTINED = []
 
 
 def read(path):
@@ -324,6 +328,8 @@ def validate_npu_configurations(base, region, artifact):
 
 class Prepared:
     def __init__(self, compiled):
+        self._active_run = None
+        self._failed = self._closed = self._quarantined = False
         import numpy as np
         from ml_dtypes import bfloat16
         self.np = np
@@ -404,6 +410,8 @@ class Prepared:
                          for index, array in self.arrays.items()}
 
     def one(self, inputs):
+        if self._closed or self._failed or self._quarantined or self._active_run is not None:
+            raise RuntimeError("prepared program is closed or has an unresolved failed invocation")
         np = self.np
         for index, array in self.arrays.items():
             if self.manifest["storage"][index]["role"] != "input":
@@ -448,10 +456,20 @@ class Prepared:
                     run = self.xrt.run(kernel)
                     for index, bo in enumerate(buffers):
                         run.set_arg(index, bo)
-                    run.start()
-                    submitted = time.perf_counter_ns()
-                    run.wait2()
-                    complete = time.perf_counter_ns()
+                    # start() can submit work before raising. Transfer the run
+                    # owner first so close() can drain even that failure path.
+                    self._active_run = run
+                    try:
+                        run.start()
+                        submitted = time.perf_counter_ns()
+                        run.wait2()
+                        if int(run.state()) != 4:  # ERT_CMD_STATE_COMPLETED
+                            raise RuntimeError("native wait2 did not prove COMPLETED")
+                        complete = time.perf_counter_ns()
+                    except BaseException:
+                        self._failed = True
+                        raise
+                    self._active_run = None
                     submit_ns += submitted - launch_begin
                     wait_ns += complete - submitted
                 complete = time.perf_counter_ns()
@@ -473,6 +491,27 @@ class Prepared:
         return outputs, sample
 
     def close(self):
+        if self._closed or self._quarantined:
+            return
+        if self._active_run is not None:
+            def terminal():
+                try:
+                    # Only COMPLETED, ERROR and ABORT prove the command ended.
+                    # TIMEOUT/NORESPONSE do not establish safe owner release.
+                    return int(self._active_run.state()) in (4, 5, 6)
+                except BaseException:
+                    return False
+            if not terminal():
+                try:
+                    self._active_run.wait2()
+                except BaseException:
+                    pass
+            if not terminal():
+                self._failed = self._quarantined = True
+                _QUARANTINED.append(self)
+                raise RuntimeError("unknown active XRT command state; complete prepared program quarantined")
+            self._active_run = None
+        self._closed = True
         for runner in self.runners:
             runner.unload()
         self.runners.clear()
@@ -480,6 +519,23 @@ class Prepared:
         self.arrays.clear()
         self.bos.clear()
         self.owners.clear()
+
+
+def check_outputs(outputs, expected, atol, rtol):
+    import numpy as np
+    if set(outputs) != set(expected):
+        raise ValueError("reference ABI differs from compiler outputs")
+    checks = {}
+    for name, value in outputs.items():
+        reference = expected[name]
+        # NPZ BF16 references use explicit payload bits, as do BF16 inputs.
+        if str(value.dtype) == "bfloat16" and reference.dtype == np.uint16:
+            reference = reference.view(value.dtype)
+        if value.shape != reference.shape or value.dtype != reference.dtype:
+            raise ValueError("reference shape/dtype differs from typed output: " + name)
+        checks[name] = bool(np.isfinite(value).all() and np.isfinite(reference).all() and
+                            np.allclose(value, reference, atol=atol, rtol=rtol))
+    return checks
 
 
 def main():
@@ -495,6 +551,9 @@ def main():
     parser.add_argument("--atol", type=float, default=1e-4)
     parser.add_argument("--rtol", type=float, default=1e-4)
     args = parser.parse_args()
+    if (not all(math.isfinite(v) and v >= 0 for v in (args.atol, args.rtol)) or
+            args.warmups < 0 or args.repeats < 1):
+        parser.error("finite nonnegative tolerances, nonnegative warmups and positive repeats required")
     args.output.mkdir(parents=True, exist_ok=False)
     if args.compile_only:
         if not args.manifest:
@@ -506,19 +565,16 @@ def main():
     import numpy as np
     item = Prepared(args.compiled)
     captured, samples = [], []
-    inputs, expected = dict(np.load(args.inputs)), dict(np.load(args.reference))
     try:
+        with np.load(args.inputs, allow_pickle=False) as archive:
+            inputs = dict(archive)
+        with np.load(args.reference, allow_pickle=False) as archive:
+            expected = dict(archive)
         for repeat in range(args.warmups + args.repeats):
             outputs, sample = item.one(inputs)
             captured.append(outputs)
             samples.append(dict(repeat=repeat, warmup=repeat < args.warmups, **sample))
-        checks = []
-        for outputs in captured:
-            if set(outputs) != set(expected):
-                raise ValueError("reference ABI differs from compiler outputs")
-            checks.append({name: bool(np.isfinite(value).all() and
-                np.allclose(value, expected[name], atol=args.atol, rtol=args.rtol))
-                for name, value in outputs.items()})
+        checks = [check_outputs(outputs, expected, args.atol, args.rtol) for outputs in captured]
         np.savez(args.output / "outputs.npz", **{
             name: np.stack([output[name] for output in captured]) for name in captured[0]})
         save(args.output / "samples.json", samples)

@@ -6,6 +6,14 @@
 #include <string>
 #include <vector>
 namespace orbit::taskflow {
+// A state is one logical storage identity, initialized by the caller and
+// returned with its final version. It is not two aliased input/output objects.
+inline bool isInputStorageRole(llvm::StringRef role) {
+  return role == "input" || role == "state";
+}
+inline bool isOutputStorageRole(llvm::StringRef role) {
+  return role == "output" || role == "state";
+}
 struct GenericInterval {
   int64_t lower = 0, upper = 0;
 }; // half open bounding region
@@ -28,6 +36,9 @@ struct GenericLoop {
   mlir::Operation *operation = nullptr;
   mlir::Value induction;
   int64_t lower = 0, upper = 0, step = 1;
+  // The source body carries scalar state across this axis. A native mapping
+  // must preserve this complete axis and its lexical nesting.
+  bool loopCarried = false;
 };
 struct GenericTask {
   std::string id;

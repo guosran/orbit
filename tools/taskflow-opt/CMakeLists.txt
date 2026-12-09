@@ -7,6 +7,127 @@ if(ORBIT_ENABLE_AIR)
   target_compile_definitions(taskflow-opt PRIVATE ORBIT_ENABLE_AIR=1)
 endif()
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_executable(taskflow-program-state-sequence-test EXCLUDE_FROM_ALL
+  ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/program-state-sequence.cpp)
+target_link_libraries(taskflow-program-state-sequence-test PRIVATE MLIRTaskflowStructured MLIRParser)
+add_custom_target(check-taskflow-program-state-sequence
+  COMMAND $<TARGET_FILE:taskflow-program-state-sequence-test>
+  DEPENDS taskflow-program-state-sequence-test)
+foreach(contract taskflow-specialization taskflow-deferred-plan heterogeneous-state program-representation-coverage generic-carry-domain program-physical-mapping program-replica-hierarchy program-native-projection)
+  string(REGEX REPLACE "^taskflow-" "" contract_name ${contract})
+  add_executable(taskflow-${contract_name}-test EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/${contract}.cpp)
+  target_link_libraries(taskflow-${contract_name}-test PRIVATE MLIRTaskflowStructured MLIRParser)
+  add_custom_target(check-taskflow-${contract_name}
+    COMMAND $<TARGET_FILE:taskflow-${contract_name}-test>
+    DEPENDS taskflow-${contract_name}-test)
+endforeach()
+add_executable(taskflow-recurrence-composition-test EXCLUDE_FROM_ALL
+  ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/taskflow-recurrence-composition.cpp)
+target_link_libraries(taskflow-recurrence-composition-test PRIVATE MLIRTaskflowStructured MLIRParser)
+add_custom_target(check-taskflow-recurrence-composition
+  COMMAND $<TARGET_FILE:taskflow-recurrence-composition-test>
+    ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/fixtures/tiling-task-recurrence.mlir
+  DEPENDS taskflow-recurrence-composition-test)
+if(ORBIT_ENABLE_AIR)
+  add_executable(taskflow-source-policy-projection-test EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/test/TaskflowAIR/source-policy-projection.cpp)
+  target_link_libraries(taskflow-source-policy-projection-test PRIVATE MLIRTaskflowAIR MLIRParser)
+  add_custom_target(check-taskflow-source-policy-projection
+    COMMAND $<TARGET_FILE:taskflow-source-policy-projection-test>
+      ${PROJECT_SOURCE_DIR}/test/TaskflowAIR/fixtures/source-placement-pointwise32.mlir
+    DEPENDS taskflow-source-policy-projection-test)
+  add_executable(taskflow-source-replica-placement-test EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/test/TaskflowAIR/source-replica-placement.cpp)
+  target_link_libraries(taskflow-source-replica-placement-test PRIVATE MLIRTaskflowAIR MLIRParser)
+  add_custom_target(check-taskflow-source-replica-placement
+    COMMAND $<TARGET_FILE:taskflow-source-replica-placement-test>
+      ${PROJECT_SOURCE_DIR}/test/TaskflowAIR/fixtures/source-replica-pointwise.mlir
+    DEPENDS taskflow-source-replica-placement-test)
+endif()
+add_executable(taskflow-source-tiling-test EXCLUDE_FROM_ALL
+  ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/taskflow-source-tiling.cpp)
+target_link_libraries(taskflow-source-tiling-test PRIVATE MLIRTaskflowStructured MLIRParser)
+add_custom_target(check-taskflow-source-tiling
+  COMMAND $<TARGET_FILE:taskflow-source-tiling-test>
+    ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/fixtures/tiling-task-public-factors.mlir
+  DEPENDS taskflow-source-tiling-test)
+add_executable(taskflow-task-tiles-test EXCLUDE_FROM_ALL
+  ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/task-tiles.cpp)
+target_link_libraries(taskflow-task-tiles-test PRIVATE MLIRTaskflowStructured MLIRParser)
+add_custom_target(check-taskflow-task-tiles
+  COMMAND $<TARGET_FILE:taskflow-task-tiles-test>
+    ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/fixtures/heterogeneous-matrix-relu.mlir
+  DEPENDS taskflow-task-tiles-test)
+add_executable(taskflow-proof-services-test EXCLUDE_FROM_ALL
+  ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/proof-services.cpp)
+target_link_libraries(taskflow-proof-services-test PRIVATE MLIRTaskflowStructured)
+add_custom_target(check-taskflow-proof-services
+  COMMAND $<TARGET_FILE:taskflow-proof-services-test>
+  DEPENDS taskflow-proof-services-test)
+add_executable(taskflow-fission-test EXCLUDE_FROM_ALL
+  ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/taskflow-fission.cpp)
+target_link_libraries(taskflow-fission-test PRIVATE MLIRTaskflowStructured MLIRParser)
+add_custom_target(check-taskflow-fission
+  COMMAND $<TARGET_FILE:taskflow-fission-test>
+    ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/fixtures/fission-task-source.mlir
+  DEPENDS taskflow-fission-test)
+add_executable(taskflow-source-mapping-actions-test EXCLUDE_FROM_ALL
+  ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/source-mapping-actions.cpp)
+target_link_libraries(taskflow-source-mapping-actions-test PRIVATE MLIRTaskflowStructured MLIRParser)
+add_custom_target(check-taskflow-source-mapping-actions
+  COMMAND $<TARGET_FILE:taskflow-source-mapping-actions-test>
+    ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/fixtures/tiling-task-public-factors.mlir
+  DEPENDS taskflow-source-mapping-actions-test)
+add_executable(taskflow-source-replica-test EXCLUDE_FROM_ALL
+  ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/taskflow-source-replica.cpp)
+target_link_libraries(taskflow-source-replica-test PRIVATE MLIRTaskflowStructured MLIRParser)
+add_custom_target(check-taskflow-source-replica
+  COMMAND $<TARGET_FILE:taskflow-source-replica-test>
+    ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/fixtures/tiling-task-public-factors.mlir
+  DEPENDS taskflow-source-replica-test)
+add_executable(taskflow-source-search-test EXCLUDE_FROM_ALL
+  ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/source-search.cpp)
+target_link_libraries(taskflow-source-search-test PRIVATE MLIRTaskflowStructured MLIRParser)
+add_custom_target(check-taskflow-source-search
+  COMMAND $<TARGET_FILE:taskflow-source-search-test>
+    ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/fixtures/tiling-task-public-factors.mlir
+  DEPENDS taskflow-source-search-test)
+add_custom_target(check-taskflow-source-pipeline
+  COMMAND ${Python3_EXECUTABLE}
+    ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/source_pipeline_v33.py
+    --tool $<TARGET_FILE:taskflow-opt>
+  DEPENDS taskflow-opt)
+if(ORBIT_ENABLE_AIR)
+  add_custom_target(check-taskflow-source-pipeline-air
+    COMMAND ${Python3_EXECUTABLE}
+      ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/source_pipeline_v33.py
+      --tool $<TARGET_FILE:taskflow-opt> --air
+    DEPENDS taskflow-opt)
+endif()
+# Public source transforms are tested without requiring a target backend.
+add_executable(taskflow-source-fusion-test EXCLUDE_FROM_ALL
+  ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/source-fusion.cpp)
+target_link_libraries(taskflow-source-fusion-test PRIVATE MLIRTaskflowStructured MLIRParser)
+add_custom_target(check-taskflow-source-fusion
+  COMMAND $<TARGET_FILE:taskflow-source-fusion-test>
+  DEPENDS taskflow-source-fusion-test)
+add_executable(taskflow-source-actions-test EXCLUDE_FROM_ALL
+  ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/source-actions.cpp)
+target_link_libraries(taskflow-source-actions-test PRIVATE MLIRTaskflowStructured MLIRParser)
+add_custom_target(check-taskflow-source-actions
+  COMMAND $<TARGET_FILE:taskflow-source-actions-test>
+    ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/fixtures/tiling-task-public-factors.mlir
+    ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/fixtures/fission-task-source.mlir
+  DEPENDS taskflow-source-actions-test)
+add_executable(taskflow-source-normalization-test EXCLUDE_FROM_ALL
+  ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/taskflow-source-normalization.cpp)
+target_link_libraries(taskflow-source-normalization-test PRIVATE MLIRTaskflowStructured MLIRParser)
+add_custom_target(check-taskflow-source-normalization
+  COMMAND $<TARGET_FILE:taskflow-source-normalization-test>
+    ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/fixtures/tiling-task-public-factors.mlir
+    ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/fixtures/fission-task-recurrence-cut.mlir
+  DEPENDS taskflow-source-normalization-test)
 add_executable(taskflow-json-ownership-test EXCLUDE_FROM_ALL
   ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/json-ownership.cpp)
 target_link_libraries(taskflow-json-ownership-test PRIVATE LLVMSupport)
@@ -113,35 +234,8 @@ target_link_libraries(taskflow-heterogeneous-mapping-test PRIVATE MLIRTaskflowSt
 add_executable(taskflow-mechanism-cost-test EXCLUDE_FROM_ALL ../../test/TaskflowGeneric/mechanism-cost.cpp)
 target_link_libraries(taskflow-mechanism-cost-test PRIVATE MLIRTaskflowStructured MLIRParser)
 
-add_executable(taskflow-sync-state-test EXCLUDE_FROM_ALL ../../test/TaskflowGeneric/sync-state.cpp)
-target_link_libraries(taskflow-sync-state-test PRIVATE MLIRTaskflowStructured)
-
-add_executable(taskflow-sync-boundary-mapping-test EXCLUDE_FROM_ALL ../../test/TaskflowGeneric/sync-boundary-mapping.cpp)
-target_link_libraries(taskflow-sync-boundary-mapping-test PRIVATE MLIRTaskflowStructured MLIRParser)
-
-add_executable(taskflow-sync-cost-test EXCLUDE_FROM_ALL ../../test/TaskflowGeneric/sync-cost.cpp)
-target_link_libraries(taskflow-sync-cost-test PRIVATE MLIRTaskflowStructured)
-
-add_executable(taskflow-sync-opt taskflow-sync-opt.cpp)
-target_link_libraries(taskflow-sync-opt PRIVATE MLIRTaskflowStructured MLIRTaskflow MLIRParser)
-
-add_executable(taskflow-sync-replay taskflow-sync-replay.cpp)
-target_link_libraries(taskflow-sync-replay PRIVATE MLIRTaskflowStructured)
-
-add_executable(taskflow-device-transfer-cost-test EXCLUDE_FROM_ALL ../../test/TaskflowGeneric/device-transfer-cost.cpp)
-target_link_libraries(taskflow-device-transfer-cost-test PRIVATE MLIRTaskflowStructured MLIRTaskflow MLIRParser)
-
-add_executable(taskflow-transfer-opt taskflow-transfer-opt.cpp)
-target_link_libraries(taskflow-transfer-opt PRIVATE MLIRTaskflowStructured MLIRTaskflow MLIRParser MLIRSCFDialect)
-
 add_executable(taskflow-program-timing-test EXCLUDE_FROM_ALL ../../test/TaskflowGeneric/program-timing.cpp)
 target_link_libraries(taskflow-program-timing-test PRIVATE MLIRTaskflowStructured MLIRTaskflow MLIRParser)
-
-add_executable(taskflow-contrast-opt taskflow-contrast-opt.cpp)
-target_link_libraries(taskflow-contrast-opt PRIVATE MLIRTaskflowStructured MLIRTaskflow MLIRParser MLIRSCFDialect)
-
-add_executable(taskflow-program-contrast-test EXCLUDE_FROM_ALL ../../test/TaskflowGeneric/program-contrast.cpp)
-target_link_libraries(taskflow-program-contrast-test PRIVATE MLIRTaskflowStructured MLIRTaskflow MLIRParser MLIRSCFDialect)
 
 add_executable(taskflow-instance-grouping-test EXCLUDE_FROM_ALL ../../test/TaskflowGeneric/instance-grouping.cpp)
 target_link_libraries(taskflow-instance-grouping-test PRIVATE MLIRTaskflowStructured MLIRTaskflow MLIRParser MLIRSCFDialect)
@@ -159,9 +253,6 @@ add_executable(taskflow-shared-input-test EXCLUDE_FROM_ALL ../../test/TaskflowGe
 target_link_libraries(taskflow-shared-input-test PRIVATE MLIRTaskflowStructured MLIRTaskflow MLIRParser MLIRSCFDialect)
 add_executable(taskflow-reuse-constraints-test EXCLUDE_FROM_ALL ../../test/TaskflowGeneric/reuse-constraints.cpp)
 target_link_libraries(taskflow-reuse-constraints-test PRIVATE MLIRTaskflowStructured MLIRTaskflow MLIRParser MLIRSCFDialect)
-add_executable(taskflow-cpsat-opt taskflow-cpsat-opt.cpp)
-target_compile_options(taskflow-cpsat-opt PRIVATE -fexceptions)
-target_link_libraries(taskflow-cpsat-opt PRIVATE ORBITConstraintSearch LLVMSupport)
 
 if(ORBIT_ENABLE_ORTOOLS)
   set(ORBIT_JOINT_TEST_MODE --require-solver)
@@ -267,6 +358,11 @@ if(ORBIT_ENABLE_AIR)
 endif()
 
 if(ORBIT_ENABLE_AIR)
+  add_custom_target(check-taskflow-aie-semantics
+    COMMAND ${Python3_EXECUTABLE}
+      ${PROJECT_SOURCE_DIR}/test/TaskflowAIR/aie_semantic_execution_regressions.py
+      --tool $<TARGET_FILE:taskflow-opt>
+    DEPENDS taskflow-opt)
   add_custom_target(check-taskflow-public-graph-air
     COMMAND ${Python3_EXECUTABLE}
       ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/public_graph_air_v27.py
@@ -379,12 +475,6 @@ add_custom_target(check-taskflow-bf16-rne
   COMMAND $<TARGET_FILE:taskflow-bf16-rne-test>
   DEPENDS taskflow-bf16-rne-test)
 
-add_custom_target(check-taskflow-solver-option-ranges
-  COMMAND ${Python3_EXECUTABLE}
-    ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/solver_option_ranges_v32.py
-    --tool $<TARGET_FILE:taskflow-cpsat-opt> ${ORBIT_PUBLIC_SEARCH_TEST_MODE}
-  DEPENDS taskflow-cpsat-opt)
-
 if(ORBIT_ENABLE_AIR)
   add_custom_target(check-taskflow-matrix-runtime-static
     COMMAND ${Python3_EXECUTABLE}
@@ -405,3 +495,57 @@ target_link_libraries(taskflow-runtime-compatibility-test PRIVATE
 add_custom_target(check-taskflow-runtime-compatibility
   COMMAND $<TARGET_FILE:taskflow-runtime-compatibility-test>
   DEPENDS taskflow-runtime-compatibility-test)
+
+foreach(contract physical-layout data-layout-search)
+  add_executable(taskflow-${contract}-test EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/${contract}.cpp)
+  target_link_libraries(taskflow-${contract}-test PRIVATE ORBITPhysicalData)
+endforeach()
+add_custom_target(check-taskflow-data-layout
+  COMMAND $<TARGET_FILE:taskflow-physical-layout-test>
+  COMMAND $<TARGET_FILE:taskflow-data-layout-search-test>
+  COMMAND $<TARGET_FILE:taskflow-program-data-layout-search-test>
+  COMMAND $<TARGET_FILE:taskflow-program-operator-source-test>
+  COMMAND $<TARGET_FILE:taskflow-program-operator-layout-registration-test>
+  COMMAND ${Python3_EXECUTABLE}
+    ${PROJECT_SOURCE_DIR}/experimental/qwen-runtime-search/test-physical-layout.py
+  COMMAND ${Python3_EXECUTABLE}
+    ${PROJECT_SOURCE_DIR}/experimental/qwen-runtime-search/test-r19-selected-bridge.py
+  DEPENDS taskflow-physical-layout-test taskflow-data-layout-search-test
+    taskflow-program-operator-source-test taskflow-program-operator-layout-registration-test
+    taskflow-program-data-layout-search-test
+  VERBATIM)
+
+add_executable(taskflow-program-operator-layout-registration-test EXCLUDE_FROM_ALL
+  ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/program-operator-layout-registration.cpp)
+target_link_libraries(taskflow-program-operator-layout-registration-test PRIVATE MLIRTaskflowStructured LLVMSupport)
+
+add_executable(taskflow-program-data-layout-search-test EXCLUDE_FROM_ALL
+  ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/program-data-layout-search.cpp)
+target_link_libraries(taskflow-program-data-layout-search-test PRIVATE MLIRTaskflowStructured LLVMSupport)
+
+add_executable(taskflow-data-layout-motivation EXCLUDE_FROM_ALL
+  ${PROJECT_SOURCE_DIR}/experimental/data-layout-search/motivation.cpp)
+target_link_libraries(taskflow-data-layout-motivation PRIVATE ORBITPhysicalData LLVMSupport)
+
+add_executable(taskflow-linear-layout-test EXCLUDE_FROM_ALL
+  ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/linear-layout.cpp)
+target_link_libraries(taskflow-linear-layout-test PRIVATE ORBITPhysicalData)
+foreach(contract taskflow-source-matrix-axes source-search-compound data-reuse-search)
+  add_executable(${contract}-test EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/${contract}.cpp)
+  target_link_libraries(${contract}-test PRIVATE MLIRTaskflowStructured MLIRParser)
+endforeach()
+
+add_custom_target(check-taskflow-expression-search
+  COMMAND $<TARGET_FILE:taskflow-linear-layout-test>
+  COMMAND $<TARGET_FILE:taskflow-source-matrix-axes-test>
+  COMMAND $<TARGET_FILE:source-search-compound-test>
+    ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/fixtures/tiling-task-public-factors.mlir
+  COMMAND $<TARGET_FILE:taskflow-data-organization-test>
+  COMMAND $<TARGET_FILE:data-reuse-search-test>
+  COMMAND ${Python3_EXECUTABLE}
+    ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/data_reuse_cli.py
+    $<TARGET_FILE:taskflow-opt> $<TARGET_FILE:data-reuse-search-test>
+  DEPENDS taskflow-linear-layout-test taskflow-source-matrix-axes-test
+    source-search-compound-test taskflow-data-organization-test data-reuse-search-test taskflow-opt)

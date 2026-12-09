@@ -310,10 +310,10 @@ bool orbit::taskflow::collectProgramInvocationFeatures(
     auto m = memory(g, a.memory);
     if (!m || m->kind != "system-bo")
       continue;
-    if (c.createdBy < 0 && !c.users.empty() && s.role == "input")
+    if (c.createdBy < 0 && !c.users.empty() && isInputStorageRole(s.role))
       initial.insert(c.allocation);
     auto location = g.outputLocations.find(a.storage);
-    if (s.role == "output" && location != g.outputLocations.end() &&
+    if (isOutputStorageRole(s.role) && location != g.outputLocations.end() &&
         location->second == a.memory && c.releasedAfter == g.events.size())
       final.insert(c.allocation);
   }

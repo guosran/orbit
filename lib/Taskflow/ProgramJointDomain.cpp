@@ -160,7 +160,7 @@ bool sourceVariant(const GenericAnalysis &a, ProgramJointDomain &d,
       cells[{st, size_t(sh)}] = g.regions.size();
       g.regions.push_back(r);
       latest.push_back(-1);
-      if (a.storages[st].role == "input") {
+      if (isInputStorageRole(a.storages[st].role)) {
         auto version = g.versions.size();
         g.versions.push_back({g.regions.size() - 1, -1});
         latest.back() = version;
@@ -614,7 +614,7 @@ bool orbit::taskflow::buildProgramJointDomain(const GenericAnalysis &a,
           auto value = v.graph.copies[copy].version;
           values.insert(value);
           auto st = v.graph.regions[v.graph.versions[value].region].storage;
-          bool external = a.storages[st].role == "output";
+          bool external = isOutputStorageRole(a.storages[st].role);
           for (auto reader : v.readers[value])
             external |=
                 !std::binary_search(members.begin(), members.end(), reader);

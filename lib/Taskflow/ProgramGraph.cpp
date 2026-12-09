@@ -1,7 +1,9 @@
 #include "Taskflow/GenericMapping.h"
+#include "Taskflow/ProgramDataRetention.h"
 #include "Taskflow/ProgramOperatorMapping.h"
 #include "Taskflow/ProgramOperatorSource.h"
 #include "Taskflow/ProgramTargetBinding.h"
+#include "Taskflow/TaskPlacement.h"
 #include "llvm/Support/raw_ostream.h"
 #include <algorithm>
 #include <cmath>
@@ -147,6 +149,11 @@ bool checkSourceInstanceCoverage(const ProgramGraph &graph,
               [&](const auto &value) { return value.loop == axes[axis]; });
           if (range == instance->domain.end())
             return fail(error, "execution coverage lacks source loop");
+          if (loop.loopCarried &&
+              (range->lower != loop.lower || range->upper != loop.upper))
+            return fail(
+                error,
+                "source recurrence axis split without explicit carry state");
           int64_t begin = (range->lower - loop.lower) / loop.step;
           int64_t end = (range->upper - loop.lower - 1) / loop.step + 1;
           box.push_back({begin, end});
@@ -493,6 +500,8 @@ llvm::json::Value graphJSON(const ProgramGraph &graph) {
                              : "borrowed actual MLIR operations and values; "
                                "serialized source is a "
                                "view, not an executable graph import"}};
+  if (!graph.retentionChoices.empty())
+    result["retention_choices"] = serializeProgramDataRetention(graph.retentionChoices);
   if (!graph.targetIdentity.empty())
     result["target_identity"] = graph.targetIdentity;
   Array bindings;
@@ -596,6 +605,9 @@ bool orbit::taskflow::parseWholeTaskProgramGraphConfig(
   if (!policy || !parseProgramDataPolicy(*policy, choice.policy, error) ||
       !placements)
     return fail(error, "choice requires a policy and task placements");
+  if (const auto *rules = decisions->get("retention_choices"))
+    if (!parseProgramDataRetention(*rules, choice.retentionChoices, error))
+      return false;
   for (const auto &value : *placements) {
     auto object = value.getAsObject();
     if (!object)
@@ -812,13 +824,21 @@ bool orbit::taskflow::finalizeProgramGraph(const GenericAnalysis &source,
     graph.inputLocations.clear();
     graph.outputLocations.clear();
     for (size_t storage = 0; storage < source.storages.size(); ++storage) {
-      if (source.storages[storage].role == "input")
+      if (isInputStorageRole(source.storages[storage].role))
         graph.inputLocations[storage] = native->memoryBinding.hostMemory;
-      if (source.storages[storage].role == "output")
+      if (isOutputStorageRole(source.storages[storage].role))
         graph.outputLocations[storage] = native->memoryBinding.hostMemory;
     }
   }
   if (native) {
+    graph.placements.clear();
+    for (const auto &implementation : native->taskImplementations)
+      graph.placements.push_back({implementation.task,
+                                  native->memoryBinding.computeResource,
+                                  native->memoryBinding.localMemory,
+                                  implementation.kind,
+                                  1,
+                                  {1, 1}});
     graph.executionGroups = native->executionGroups;
     for (auto &group : graph.executionGroups) {
       group.memberEvents.clear();
@@ -853,9 +873,10 @@ bool orbit::taskflow::finalizeProgramGraph(const GenericAnalysis &source,
           auto storage = graph.regions[version.region].storage;
           if (graph.allocations[copy.allocation].memory != call.endpointMemory)
             continue;
-          if (copy.createdBy < 0 && source.storages[storage].role == "input")
+          if (copy.createdBy < 0 &&
+              isInputStorageRole(source.storages[storage].role))
             call.inputCopies.push_back(c);
-          if (source.storages[storage].role == "output" &&
+          if (isOutputStorageRole(source.storages[storage].role) &&
               latest[version.region] == int64_t(copy.version) &&
               copy.releasedAfter == graph.events.size())
             call.outputCopies.push_back(c);
@@ -906,6 +927,7 @@ bool orbit::taskflow::finalizeProgramGraph(const GenericAnalysis &source,
       instance.implementation = implementation->kind;
       instance.lanes = implementation->lanes;
       instance.parallelLoop = implementation->parallelLoop;
+      instance.resourceShape = {1, 1};
       if (native->strategy == "serial-tiled") {
         if (event.phase >= native->phases.size())
           return fail(error, "instance refers to an absent source phase");
@@ -945,7 +967,8 @@ bool orbit::taskflow::finalizeProgramGraph(const GenericAnalysis &source,
     host.submissionCount = 0;
     graph.executionRegions = {host};
   }
-  return schedule(graph, graph.schedule, error);
+  return checkTaskPlacementChoices(source, graph, error) &&
+         schedule(graph, graph.schedule, error);
 }
 
 bool orbit::taskflow::refreshProgramGraphSchedule(ProgramGraph &graph,
@@ -1020,14 +1043,19 @@ bool orbit::taskflow::checkProgramGraph(const ProgramGraph &graph,
   if (graph.operatorSource)
     return checkProgramOperatorGraph(graph, error);
   const auto &source = graph.source;
-  if (!checkProgramGraphSource(source, graph, error))
+  if (!checkProgramGraphSource(source, graph, error) ||
+      !checkTaskPlacementChoices(source, graph, error))
     return false;
   StaticConfig target;
   target.domains = graph.domains;
   target.memories = graph.memories;
   target.resources = graph.resources;
   target.links = graph.links;
-  if (!validateMemoryArchitecture(target, error))
+  if (!validateMemoryArchitecture(target, error) ||
+      !checkProgramReplicaPlacements(source, target, graph.placements, error))
+    return false;
+  if (!validateProgramDataRetention(source, graph.regions, graph.memories,
+                                    graph.retentionChoices, error))
     return false;
   if (graph.clockMHz &&
       (!std::isfinite(*graph.clockMHz) || *graph.clockMHz <= 0))
@@ -1039,9 +1067,9 @@ bool orbit::taskflow::checkProgramGraph(const ProgramGraph &graph,
     return fail(error, "unsupported allocation lifetime semantics");
   std::set<size_t> inputStorages, outputStorages;
   for (size_t storage = 0; storage < source.storages.size(); ++storage) {
-    if (source.storages[storage].role == "input")
+    if (isInputStorageRole(source.storages[storage].role))
       inputStorages.insert(storage);
-    if (source.storages[storage].role == "output")
+    if (isOutputStorageRole(source.storages[storage].role))
       outputStorages.insert(storage);
   }
   auto boundariesValid = [&](const auto &locations, const auto &expected) {
@@ -1244,8 +1272,8 @@ bool orbit::taskflow::checkProgramGraph(const ProgramGraph &graph,
         value.producer >= int64_t(graph.events.size()))
       return fail(error, "invalid logical version producer");
     if (value.producer < 0) {
-      if (source.storages[graph.regions[value.region].storage].role !=
-              "input" ||
+      if (!isInputStorageRole(
+              source.storages[graph.regions[value.region].storage].role) ||
           latest[value.region] >= 0)
         return fail(error, "fabricated initial version");
       latest[value.region] = version;
@@ -1726,9 +1754,19 @@ bool orbit::taskflow::checkProgramGraph(const ProgramGraph &graph,
           region.submissionCount != 1)
         return fail(error, "refined region needs tasks, implementation, "
                            "members and one invocation");
+      std::set<size_t> actualTasks;
+      for (size_t event : members)
+        if (graph.events[event].kind != "transfer")
+          actualTasks.insert(graph.events[event].task);
+      std::set<size_t> declaredTasks(region.sourceTasks.begin(),
+                                     region.sourceTasks.end());
+      if (declaredTasks != actualTasks ||
+          declaredTasks.size() != region.sourceTasks.size())
+        return fail(error,
+                    "region task templates differ from its actual instances");
       for (size_t task : region.sourceTasks) {
-        if (task >= taskOwners.size() || taskOwners[task] != SIZE_MAX)
-          return fail(error, "duplicate or invalid region task");
+        if (task >= taskOwners.size())
+          return fail(error, "invalid region task");
         taskOwners[task] = r;
       }
       for (size_t parent : region.predecessorRegions)
@@ -1750,7 +1788,9 @@ bool orbit::taskflow::checkProgramGraph(const ProgramGraph &graph,
       return fail(error, "source task missing execution region");
     for (size_t event = 0; event < graph.events.size(); ++event) {
       const auto &value = graph.events[event];
-      if (value.kind != "transfer" && taskOwners[value.task] != owners[event])
+      if (value.kind != "transfer" &&
+          !llvm::is_contained(graph.executionRegions[owners[event]].sourceTasks,
+                              value.task))
         return fail(error, "compute event executes in wrong region");
       for (size_t dependency : value.dependencies)
         if (owners[dependency] > owners[event])
@@ -1805,6 +1845,8 @@ bool orbit::taskflow::checkProgramGraph(const ProgramGraph &graph,
     if (cursor != graph.regionEvents.size())
       return fail(error, "extra or duplicate region lifecycle submission");
   }
+  if (!checkProgramInvocationWaves(graph, error))
+    return false;
   MappingGraphSchedule expected;
   if (!schedule(graph, expected, error) ||
       !sameJSON(scheduleJSON(expected), scheduleJSON(graph.schedule)))

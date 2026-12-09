@@ -4,7 +4,7 @@
 #include "Taskflow/GenericReuse.h"
 #include "Taskflow/NativeTransforms.h"
 #include "Taskflow/ProgramAllSearch.h"
-#include "Taskflow/StaticEvaluation.h"
+#include "Taskflow/SourceSearchDriver.h"
 #include "TaskflowDialect/TaskflowDialect.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -125,6 +125,24 @@ j::Object nativeRequestedConfiguration(mlir::ModuleOp module) {
       {"vector_lanes", lanes ? lanes.getInt() : 1},
       {"mapping_readable", readable},
       {"diagnostic", diagnostic}};
+  if (auto table = module->getAttrOfType<mlir::ArrayAttr>("orbit.task_tiles")) {
+    j::Array entries;
+    for (auto raw : table) {
+      auto entry = mlir::dyn_cast<mlir::DictionaryAttr>(raw);
+      auto task =
+          entry ? entry.getAs<mlir::IntegerAttr>("task") : mlir::IntegerAttr{};
+      auto sizes = entry ? entry.getAs<mlir::DenseI64ArrayAttr>("sizes")
+                         : mlir::DenseI64ArrayAttr{};
+      if (!task || !sizes)
+        continue;
+      j::Array values;
+      for (int64_t size : sizes.asArrayRef())
+        values.push_back(size);
+      entries.push_back(
+          j::Object{{"task", task.getInt()}, {"sizes", std::move(values)}});
+    }
+    result["task_tiles"] = std::move(entries);
+  }
   if (!choice.taskGroup.empty()) {
     j::Array v;
     for (auto t : choice.taskGroup)
@@ -350,9 +368,84 @@ std::vector<SearchAction> orbit::taskflow::generateNativeTileActions(
   }
   return actions;
 }
+std::vector<SearchAction> orbit::taskflow::generateNativeTaskTileActions(
+    const GenericAnalysis &analysis, llvm::ArrayRef<TaskTileChoice> current,
+    const GenericTargetCapabilities &capabilities, uint64_t round,
+    size_t pageSlots) {
+  struct Stream {
+    size_t task, axis;
+    int64_t extent, alignment;
+  };
+  std::vector<Stream> streams;
+  std::vector<std::vector<int64_t>> sizes(analysis.tasks.size());
+  for (size_t task = 0; task < analysis.tasks.size(); ++task) {
+    for (const auto &loop : analysis.tasks[task].loops) {
+      if (loop.upper <= loop.lower || loop.step <= 0 ||
+          (loop.lower < 0 && loop.upper > INT64_MAX + loop.lower))
+        return {};
+      sizes[task].push_back((loop.upper - loop.lower - 1) / loop.step + 1);
+    }
+    for (const auto &choice : current)
+      if (choice.task == task && choice.sizes.size() == sizes[task].size())
+        sizes[task] = choice.sizes;
+    for (size_t axis = 0; axis < analysis.tasks[task].loops.size(); ++axis) {
+      const auto &loop = analysis.tasks[task].loops[axis];
+      int64_t extent = (loop.upper - loop.lower - 1) / loop.step + 1;
+      int64_t alignment = axis < capabilities.tileAlignment.size()
+                              ? capabilities.tileAlignment[axis]
+                              : 1;
+      if (alignment > 0)
+        streams.push_back({task, axis, extent, std::min(extent, alignment)});
+    }
+  }
+  if (streams.empty() || !round || !pageSlots ||
+      round - 1 > (UINT64_MAX - pageSlots) / pageSlots)
+    return {};
+  // A fixed page spans task/axis streams round-robin. Each stream advances
+  // even when its proposal is a duplicate, invalid or already the current
+  // choice. Small axes cannot consume the larger axes' generation budget.
+  uint64_t first = (round - 1) * pageSlots;
+  std::vector<SearchAction> actions;
+  for (size_t slot = 0; slot < pageSlots; ++slot) {
+    uint64_t position = first + slot;
+    const auto &stream = streams[position % streams.size()];
+    uint64_t visit = position / streams.size();
+    if (visit >= static_cast<uint64_t>(stream.extent))
+      continue;
+    std::vector<int64_t> prefix{stream.extent};
+    if (stream.alignment != stream.extent)
+      prefix.push_back(stream.alignment);
+    int64_t value;
+    if (visit < prefix.size())
+      value = prefix[visit];
+    else {
+      value = static_cast<int64_t>(visit - prefix.size()) + 1;
+      auto excluded = prefix;
+      std::sort(excluded.begin(), excluded.end());
+      for (int64_t reserved : excluded)
+        if (value >= reserved)
+          ++value;
+    }
+    auto requested = sizes[stream.task];
+    requested[stream.axis] = value;
+    if (requested == sizes[stream.task])
+      continue;
+    SearchAction action{"auto_task_tiles_" + std::to_string(stream.task), {}};
+    for (int64_t extent : requested)
+      action.name += "_" + std::to_string(extent);
+    action.taskTile = TaskTileChoice{stream.task, std::move(requested)};
+    actions.push_back(std::move(action));
+  }
+  return actions;
+}
 bool orbit::taskflow::runStructuredSearch(const Program &source,
                                           const SearchOptions &o,
                                           std::string &e) {
+  bool handled = false;
+  if (!tryRunSourceSearch(o, handled, e))
+    return false;
+  if (handled)
+    return true;
   const auto searchStart = std::chrono::steady_clock::now();
   auto elapsedMs = [&]() {
     return std::chrono::duration<double, std::milli>(
@@ -425,6 +518,33 @@ bool orbit::taskflow::runStructuredSearch(const Program &source,
     if (tiles && !setNativeAIRTileSizes(*module, tiles->tileM, tiles->tileN,
                                         tiles->tileK, reason))
       return false;
+    if (mappingAction && mappingAction->taskTile) {
+      GenericAnalysis currentAnalysis;
+      std::vector<TaskTileChoice> choices;
+      const auto &choice = *mappingAction->taskTile;
+      if (!analyzeGenericProgram(*module, currentAnalysis, reason) ||
+          choice.task >= currentAnalysis.tasks.size() ||
+          choice.sizes.size() !=
+              currentAnalysis.tasks[choice.task].loops.size() ||
+          !readTaskTileChoices(*module, currentAnalysis.tasks.size(), choices,
+                               reason)) {
+        if (reason.empty())
+          reason =
+              "task-local tile action differs from the current source axes";
+        return false;
+      }
+      auto found =
+          std::find_if(choices.begin(), choices.end(), [&](const auto &old) {
+            return old.task == choice.task;
+          });
+      if (found == choices.end())
+        choices.push_back(choice);
+      else
+        *found = choice;
+      if (!setTaskTileChoices(*module, currentAnalysis.tasks.size(), choices,
+                              reason))
+        return false;
+    }
     if (mappingAction && mappingAction->mapping &&
         !setNativeMappingChoice(*module, *mappingAction->mapping, reason))
       return false;
@@ -485,9 +605,10 @@ bool orbit::taskflow::runStructuredSearch(const Program &source,
   if (auto automatic =
           config.getAsObject()->getObject("native_auto_candidates"))
     if (automatic->getString("algorithm") == "cp-sat-all" ||
-        automatic->getString("algorithm") == "orbit-public-beam") {
+        automatic->getString("algorithm") == "orbit-public-beam" ||
+        automatic->getString("algorithm") == "orbit-region-memo") {
       if (!nativeBody || automatic->getString("mode") != "joint") {
-        e = "cp-sat-all requires native source and joint mode";
+        e = "public all-dimension search requires native source and joint mode";
         return false;
       }
       if (o.resume || !o.checkpoint.empty()) {
@@ -542,6 +663,7 @@ bool orbit::taskflow::runStructuredSearch(const Program &source,
   };
   bool automatic = false;
   std::string automaticMode = "joint", reuseAlgorithm = "v19-contiguous";
+  std::string tileScope = "module";
   size_t maxJointProposals = 8, maxJointTiles = 4;
   size_t maxTileProposals = 12, maxResidencyProposals = 8,
          maxResidencyGroups = 4;
@@ -592,8 +714,21 @@ bool orbit::taskflow::runStructuredSearch(const Program &source,
           "implementation-residency";
       return false;
     }
+    if (auto scope = object->get("tile_scope")) {
+      auto value = scope->getAsString();
+      if (!value || (*value != "module" && *value != "task")) {
+        e = "tile_scope must be module or task";
+        return false;
+      }
+      tileScope = value->str();
+    }
     if (auto algorithm = object->getString("algorithm"))
       reuseAlgorithm = algorithm->str();
+    if (tileScope == "task" && reuseAlgorithm != "v19-contiguous") {
+      e = "task-local tile scope currently requires v19-contiguous; other "
+          "algorithms use module domains";
+      return false;
+    }
     catalogueMode = reuseAlgorithm == "strong-reuse-first" ||
                     reuseAlgorithm == "strong-tile-first" ||
                     reuseAlgorithm == "alternating" ||
@@ -742,7 +877,8 @@ bool orbit::taskflow::runStructuredSearch(const Program &source,
       explorationSlots = *value;
     }
     for (auto &entry : *object)
-      if (entry.first != "mode" && entry.first != "max_tile_proposals" &&
+      if (entry.first != "mode" && entry.first != "tile_scope" &&
+          entry.first != "max_tile_proposals" &&
           entry.first != "exploration_slots" &&
           entry.first != "max_residency_proposals" &&
           entry.first != "max_residency_groups" && entry.first != "algorithm" &&
@@ -786,6 +922,11 @@ bool orbit::taskflow::runStructuredSearch(const Program &source,
     nativeActions.push_back({"split_outer_loops", {}});
   if (auto candidates =
           config.getAsObject()->getArray("native_air_tile_candidates")) {
+    if (tileScope == "task") {
+      e = "task-local automatic scope cannot mix explicit module tile "
+          "candidates";
+      return false;
+    }
     nativeActions.clear();
     for (auto &candidate : *candidates) {
       auto triple = candidate.getAsArray();
@@ -1116,6 +1257,10 @@ bool orbit::taskflow::runStructuredSearch(const Program &source,
   auto nativeActionsFor = [&](const State &state, int64_t expansionRound = -1) {
     if (expansionRound < 0)
       expansionRound = state.round + 1;
+    const std::string proposalKey =
+        tileScope == "task"
+            ? state.key + "@round_" + std::to_string(expansionRound)
+            : state.key;
     const auto cacheKey = hash(evaluationBinding + state.key + ":" +
                                std::to_string(expansionRound));
     if (auto found = actionCache.find(cacheKey); found != actionCache.end()) {
@@ -1157,7 +1302,7 @@ bool orbit::taskflow::runStructuredSearch(const Program &source,
           action.options.tileK = p.tileSizes[2];
           actions.push_back(std::move(action));
         }
-        automaticProposals[state.key] =
+        automaticProposals[proposalKey] =
             j::Array{j::Value(std::move(result.report))};
       }
       actionCache.emplace(cacheKey, actions);
@@ -1169,7 +1314,79 @@ bool orbit::taskflow::runStructuredSearch(const Program &source,
       std::string diagnostic;
       j::Array proposals;
       if (module && analyzeGenericProgram(*module, analysis, diagnostic)) {
-        if (automaticMode != "implementation-residency" &&
+        if (tileScope == "task" &&
+            automaticMode != "implementation-residency") {
+          std::vector<TaskTileChoice> current;
+          if (!readTaskTileChoices(*module, analysis.tasks.size(), current,
+                                   diagnostic))
+            diagnostic = "task-local proposal table is invalid: " + diagnostic;
+          else {
+            GenericMappingPlan baseline;
+            if (planGenericMapping(analysis, staticConfig, baseline,
+                                   diagnostic)) {
+              std::vector<TaskTileChoice> effective;
+              for (size_t task = 0; task < analysis.tasks.size(); ++task) {
+                TaskTileChoice choice{task, {}};
+                choice.sizes.resize(analysis.tasks[task].loops.size(), 0);
+                for (const auto &phase : baseline.phases)
+                  if (phase.task == task)
+                    for (const auto &bound : phase.loops)
+                      if (bound.loop < choice.sizes.size())
+                        choice.sizes[bound.loop] = std::max(
+                            choice.sizes[bound.loop],
+                            (bound.upper - bound.lower -
+                             1) / analysis.tasks[task].loops[bound.loop].step +
+                                1);
+                for (size_t axis = 0; axis < choice.sizes.size(); ++axis)
+                  if (choice.sizes[axis] == 0) {
+                    const auto &loop = analysis.tasks[task].loops[axis];
+                    choice.sizes[axis] =
+                        (loop.upper - loop.lower - 1) / loop.step + 1;
+                  }
+                for (const auto &existing : current)
+                  if (existing.task == task)
+                    choice = existing;
+                effective.push_back(std::move(choice));
+              }
+              current = std::move(effective);
+            }
+            for (auto action : generateNativeTaskTileActions(
+                     analysis, current, proposalCapabilities,
+                     static_cast<uint64_t>(expansionRound), maxTileProposals)) {
+              std::string candidateText = state.nativeMLIR;
+              diagnostic.clear();
+              bool legal = nativeTransform(candidateText, false, diagnostic,
+                                           nullptr, &action);
+              auto candidate = parseNative(candidateText);
+              GenericAnalysis facts;
+              GenericMappingPlan plan;
+              legal = legal && candidate &&
+                      analyzeGenericProgram(*candidate, facts, diagnostic) &&
+                      planGenericMapping(facts, staticConfig, plan, diagnostic);
+              j::Object proposal{{"action", action.name},
+                                 {"kind", "task-tiling"},
+                                 {"tile_scope", "task"},
+                                 {"round", expansionRound},
+                                 {"candidate_id", hash(candidateText)},
+                                 {"planner_supported", legal},
+                                 {"reason", diagnostic},
+                                 {"enumeration_complete", false},
+                                 {"generation_policy",
+                                  "task-axis-round-robin-positive-extents-v1"},
+                                 {"page_slots", int64_t(maxTileProposals)},
+                                 {"target_capability_identity",
+                                  proposalCapabilities.identity}};
+              if (candidate)
+                proposal["requested_configuration"] =
+                    nativeRequestedConfiguration(*candidate);
+              proposals.push_back(std::move(proposal));
+              if (legal)
+                actions.push_back(std::move(action));
+            }
+          }
+        }
+        if (tileScope == "module" &&
+            automaticMode != "implementation-residency" &&
             (reuseAlgorithm == "v19-contiguous" ||
              reuseAlgorithm == "data-reuse-joint" ||
              (reuseAlgorithm == "reuse-then-tiling" && state.round > 0))) {
@@ -1244,18 +1461,18 @@ bool orbit::taskflow::runStructuredSearch(const Program &source,
             actions.push_back(std::move(action));
           }
       }
-      automaticProposals[state.key] = std::move(proposals);
+      automaticProposals[proposalKey] = std::move(proposals);
       actions.erase(
-          std::remove_if(actions.begin(), actions.end(),
-                         [&](const auto &action) {
-                           return automaticMode == "tiling-only"
-                                      ? (!action.implementation.empty() ||
-                                         bool(action.mapping) ||
-                                         action.partitionExtent >= 0)
-                                      : automaticMode ==
-                                                "implementation-residency" &&
-                                            action.options.tileM;
-                         }),
+          std::remove_if(
+              actions.begin(), actions.end(),
+              [&](const auto &action) {
+                return automaticMode == "tiling-only"
+                           ? (!action.implementation.empty() ||
+                              bool(action.mapping) ||
+                              action.partitionExtent >= 0)
+                           : automaticMode == "implementation-residency" &&
+                                 (action.options.tileM || action.taskTile);
+              }),
           actions.end());
     }
     if (discoverMappings &&
@@ -1319,7 +1536,7 @@ bool orbit::taskflow::runStructuredSearch(const Program &source,
                  legal ? j::Value(plan.residentBytes) : j::Value(nullptr)}};
             if (!legal)
               proposal["native_mlir"] = text;
-            automaticProposals[state.key].getAsArray()->push_back(
+            automaticProposals[proposalKey].getAsArray()->push_back(
                 std::move(proposal));
             if (!legal)
               continue;
@@ -1337,7 +1554,7 @@ bool orbit::taskflow::runStructuredSearch(const Program &source,
         auto discovery = discoverGenericReuseProposals(
             analysis, staticConfig, maxJointProposals, maxResidencyGroups,
             reuseAlgorithm == "fixed-tiling" ? 1 : maxJointTiles);
-        auto &reports = *automaticProposals[state.key].getAsArray();
+        auto &reports = *automaticProposals[proposalKey].getAsArray();
         for (auto &rejection : discovery.rejected)
           reports.push_back(std::move(rejection));
         std::set<std::string> sequentialScopes;
@@ -1493,7 +1710,8 @@ bool orbit::taskflow::runStructuredSearch(const Program &source,
         nativePlugin
             ? o.nativeEvaluator(text, staticConfig, directory, reason)
             : (nativeAir ? evaluateGenericMLIR(text, staticConfig, reason)
-                         : evaluateStaticMLIR(text, staticConfig, reason));
+                         : (reason = "legacy static evaluator removed",
+                            llvm::json::Value(nullptr)));
     if (catalogueMode && checkingCheckpoint) {
       const auto after = genericMappingStatistics();
       checkpointEvaluationWork[hash(text)] = {
@@ -1893,8 +2111,9 @@ bool orbit::taskflow::runStructuredSearch(const Program &source,
           return false;
         }
         if (!parentEligible(*parent) ||
-            (catalogueMode ? state.round <= parent->round
-                           : state.round != parent->round + 1)) {
+            ((catalogueMode || (automatic && tileScope == "task"))
+                 ? state.round <= parent->round
+                 : state.round != parent->round + 1)) {
           e = "checkpoint parent/child round consistency failed";
           return false;
         }
@@ -2109,6 +2328,14 @@ bool orbit::taskflow::runStructuredSearch(const Program &source,
         for (const auto &state : archive)
           if (state.round == int64_t(i + 1))
             candidates.push_back(state);
+      if (!catalogueMode && automatic && tileScope == "task")
+        for (const auto &parentKey : expectedBeam) {
+          auto parent = llvm::find_if(archive, [&](const auto &state) {
+            return state.key == parentKey;
+          });
+          if (parent != archive.end())
+            candidates.push_back(*parent);
+        }
       auto recomputed = selectParents(std::move(candidates));
       if (recomputed.size() != selected->size()) {
         e = "checkpoint selected beam differs from scored round";
@@ -2573,7 +2800,11 @@ bool orbit::taskflow::runStructuredSearch(const Program &source,
   }
   for (; !catalogueMode && nextRound <= o.maxRounds && !beam.empty() &&
          (reuseAlgorithm != "cp-sat" || budgetStop.empty());) {
+    // Task-local pages may consist entirely of current choices or unsupported
+    // sizes. Carry parents so an empty page cannot masquerade as convergence.
     std::vector<State> children;
+    if (automatic && tileScope == "task")
+      children = beam;
     for (auto &parent : beam)
       for (auto &action :
            (nativeBody ? nativeActionsFor(parent, nextRound)

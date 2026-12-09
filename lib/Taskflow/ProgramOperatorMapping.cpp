@@ -50,32 +50,52 @@ bool validatePacking(const ProgramOperatorSource &source,
                         : (value.dtype == "i8" || value.dtype == "ui8" ? 1
                                                                        : 0)));
   for (const auto &f : packing.fragments) {
+    const size_t physicalRank = f.physicalShape.size();
     if (f.allocationId.empty() || !ids.insert(f.allocationId).second ||
         f.memory.empty() || !element || f.dtype != value.dtype ||
         f.bytes <= 0 || f.sourceOffsets.size() != rank ||
-        f.sourceExtents.size() != rank || f.physicalShape.size() != rank ||
-        f.physicalOffsets.size() != rank || f.strides.size() != rank)
+        f.sourceExtents.size() != rank ||
+        f.physicalOffsets.size() != physicalRank ||
+        f.strides.size() != physicalRank ||
+        (!f.physicalLayout && physicalRank != rank))
       return fail(error, "invalid packed fragment identity/dtype/rank");
     __int128 part = 1, physical = element, stride = 1;
-    for (size_t reverse = rank; reverse > 0; --reverse) {
-      size_t i = reverse - 1;
+    std::vector<uint64_t> logicalShape;
+    for (size_t i = 0; i < rank; ++i) {
       if (f.sourceOffsets[i] < 0 || f.sourceExtents[i] <= 0 ||
-          __int128(f.sourceOffsets[i]) + f.sourceExtents[i] > value.shape[i] ||
-          f.physicalShape[i] <= 0 || f.physicalOffsets[i] < 0 ||
-          __int128(f.physicalOffsets[i]) + f.sourceExtents[i] >
-              f.physicalShape[i] ||
-          stride > INT64_MAX || f.strides[i] != stride)
-        return fail(error, "packed fragment exceeds source/physical bounds or "
-                           "row-major strides");
+          __int128(f.sourceOffsets[i]) + f.sourceExtents[i] > value.shape[i])
+        return fail(error, "packed fragment exceeds source bounds");
       part *= f.sourceExtents[i];
+      if (part > INT64_MAX)
+        return fail(error, "packed fragment extent overflow");
+      logicalShape.push_back(uint64_t(f.sourceExtents[i]));
+    }
+    if (f.physicalLayout &&
+        (!f.physicalLayout->valid() ||
+         f.physicalLayout->logicalShape() != logicalShape ||
+         f.physicalLayout->physicalShape().size() != physicalRank))
+      return fail(error, "typed packing layout does not match source region");
+    for (size_t reverse = physicalRank; reverse > 0; --reverse) {
+      size_t i = reverse - 1;
+      if (f.physicalShape[i] <= 0 || f.physicalOffsets[i] < 0 ||
+          stride > INT64_MAX || f.strides[i] != stride)
+        return fail(error, "packed physical shape/offset/stride is invalid");
+      if (f.physicalLayout) {
+        if (f.physicalOffsets[i] != 0 ||
+            uint64_t(f.physicalShape[i]) !=
+                f.physicalLayout->physicalShape()[i])
+          return fail(error, "typed dense packing shape/offset mismatch");
+      } else if (__int128(f.physicalOffsets[i]) + f.sourceExtents[i] >
+                 f.physicalShape[i])
+        return fail(error, "packed fragment exceeds physical bounds");
       physical *= f.physicalShape[i];
       stride *= f.physicalShape[i];
-      if (physical > INT64_MAX || part > INT64_MAX || stride > INT64_MAX)
-        return fail(error, "packed fragment extent/byte overflow");
+      if (physical > INT64_MAX || stride > INT64_MAX)
+        return fail(error, "packed fragment byte overflow");
     }
     if (physical != f.bytes)
       return fail(error,
-                  "physical packing bytes do not match padded allocation");
+                  "physical packing bytes do not match allocation");
     covered += part;
   }
   for (size_t a = 0; a < packing.fragments.size(); ++a)
@@ -576,14 +596,11 @@ bool orbit::taskflow::parseProgramOperatorInvocationControlModel(
   model = std::move(parsed);
   return true;
 }
-bool orbit::taskflow::scheduleProgramOperatorGraph(
+// Only callers that have just constructed and checked this exact unscheduled
+// graph may use this helper. The public API always validates its input first.
+static bool scheduleCheckedProgramOperatorGraph(
     ProgramGraph &graph, const ProgramOperatorMapping &mapping,
     std::string &error) {
-  if (!graph.operatorSource || !graph.operatorSelection ||
-      graph.operatorMapping || !checkProgramGraph(graph, error))
-    return fail(error,
-                "requires an unscheduled checked physical source graph: " +
-                    error);
   if (mapping.variants.size() != graph.events.size())
     return fail(error, "variant count does not match actual invocations");
   for (size_t i = 0; i < mapping.variants.size(); ++i)
@@ -606,6 +623,16 @@ bool orbit::taskflow::scheduleProgramOperatorGraph(
   graph.schedule = std::move(schedule);
   graph.estimatedMakespanMs = graph.schedule.estimatedMakespanMs;
   return checkProgramGraph(graph, error);
+}
+bool orbit::taskflow::scheduleProgramOperatorGraph(
+    ProgramGraph &graph, const ProgramOperatorMapping &mapping,
+    std::string &error) {
+  if (!graph.operatorSource || !graph.operatorSelection ||
+      graph.operatorMapping || !checkProgramGraph(graph, error))
+    return fail(error,
+                "requires an unscheduled checked physical source graph: " +
+                    error);
+  return scheduleCheckedProgramOperatorGraph(graph, mapping, error);
 }
 bool orbit::taskflow::checkProgramOperatorMapping(const ProgramGraph &graph,
                                                   std::string &error) {
@@ -681,17 +708,44 @@ j::Value orbit::taskflow::serializeProgramOperatorMapping(
                                {"extents", integers(part.extents)}});
     for (const auto &packing : v.packedInputs) {
       j::Array fragments;
-      for (const auto &f : packing.fragments)
-        fragments.push_back(
-            j::Object{{"allocation_id", f.allocationId},
-                      {"memory", f.memory},
-                      {"dtype", f.dtype},
-                      {"bytes", f.bytes},
-                      {"source_offsets", integers(f.sourceOffsets)},
-                      {"source_extents", integers(f.sourceExtents)},
-                      {"physical_shape", integers(f.physicalShape)},
-                      {"physical_offsets", integers(f.physicalOffsets)},
-                      {"strides", integers(f.strides)}});
+      for (const auto &f : packing.fragments) {
+        j::Object fragment{{"allocation_id", f.allocationId},
+                           {"memory", f.memory},
+                           {"dtype", f.dtype},
+                           {"bytes", f.bytes},
+                           {"source_offsets", integers(f.sourceOffsets)},
+                           {"source_extents", integers(f.sourceExtents)},
+                           {"physical_shape", integers(f.physicalShape)},
+                           {"physical_offsets", integers(f.physicalOffsets)},
+                           {"strides", integers(f.strides)}};
+        if (f.physicalLayout && f.physicalLayout->isLinearLayout()) {
+          const auto &linear = *f.physicalLayout->linearLayout();
+          auto integers64 = [](const auto &values) {
+            j::Array result;
+            for (auto v : values) result.push_back(int64_t(v));
+            return result;
+          };
+          fragment["physical_layout"] = j::Object{
+              {"kind", "linear"}, {"physical_shape", integers64(linear.inputShape())},
+              {"logical_shape", integers64(linear.outputShape())},
+              {"bases", integers64(linear.bases())}};
+        } else if (f.physicalLayout) {
+          j::Array factors, order;
+          for (const auto &dimension : f.physicalLayout->axisFactors()) {
+            j::Array values;
+            for (auto n : dimension)
+              values.push_back(int64_t(n));
+            factors.push_back(std::move(values));
+          }
+          for (auto axis : f.physicalLayout->physicalAxisOrder())
+            order.push_back(int64_t(axis));
+          fragment["physical_layout"] =
+              j::Object{{"kind", "split-permutation"},
+                        {"axis_factors", std::move(factors)},
+                        {"axis_order", std::move(order)}};
+        }
+        fragments.push_back(std::move(fragment));
+      }
       packedInputs.push_back(
           j::Object{{"source_value", int64_t(packing.sourceValue)},
                     {"packing_identity", packing.packingIdentity},
@@ -1007,15 +1061,37 @@ orbit::taskflow::evaluateProgramOperatorMappingCandidate(
     std::shared_ptr<const ProgramOperatorSource> source,
     const ProgramOperatorMappingCandidate &candidate,
     const StaticConfig &target, llvm::StringRef hostMemory,
-    ProgramGraph &materialized) {
+    ProgramGraph &materialized,
+    const std::function<void(llvm::StringRef)> &progress) {
   ProgramSearchEvaluation result;
   std::string error;
   auto checked = candidate;
-  if (!source ||
-      !canonicalizeProgramOperatorCandidate(*source, checked, error) ||
-      !materializeProgramOperatorGraph(source, checked.selection, target,
-                                       hostMemory, materialized, error) ||
-      !scheduleProgramOperatorGraph(materialized, checked.mapping, error)) {
+  auto phase = [&](llvm::StringRef name) {
+    if (progress)
+      progress(name);
+  };
+  auto evaluate = [&] {
+    if (!source)
+      return false;
+    phase("final-canonicalize-begin");
+    if (!canonicalizeProgramOperatorCandidate(*source, checked, error))
+      return false;
+    phase("final-canonicalize-end");
+    phase("final-materialize-begin");
+    if (!materializeProgramOperatorGraph(source, checked.selection, target,
+                                          hostMemory, materialized, error))
+      return false;
+    phase("final-materialize-end");
+    phase("final-schedule-begin");
+    // materializeProgramOperatorGraph has just checked this exact graph. The
+    // helper still fully checks the resulting scheduled/packed graph.
+    if (!scheduleCheckedProgramOperatorGraph(materialized, checked.mapping,
+                                               error))
+      return false;
+    phase("final-schedule-end");
+    return true;
+  };
+  if (!evaluate()) {
     result.message = error;
     // A missing implementation duration is unavailable evidence, rather than
     // mathematical infeasibility. No zero-duration replacement is introduced.
@@ -1275,6 +1351,98 @@ bool orbit::taskflow::parseProgramOperatorMappingRegistrations(
               !numbers(*f, "strides", fragment.strides))
             return fail(
                 error, "packed fragment has invalid integer coordinate arrays");
+          if (auto *layout = f->getObject("physical_layout")) {
+            auto kind = layout->getString("kind");
+            if (kind && *kind == "linear") {
+              for (const auto &field : *layout)
+                if (field.first != "kind" && field.first != "physical_shape" &&
+                    field.first != "logical_shape" && field.first != "bases")
+                  return fail(error, "unknown linear layout field");
+              std::vector<int64_t> physicalShape, logicalShape, basisValues;
+              if (!numbers(*layout, "physical_shape", physicalShape) ||
+                  !numbers(*layout, "logical_shape", logicalShape) ||
+                  !numbers(*layout, "bases", basisValues) ||
+                  logicalShape != fragment.sourceExtents)
+                return fail(error, "linear layout source shape or basis metadata mismatch");
+              std::vector<uint64_t> physical, logical, bases;
+              for (auto n : physicalShape) {
+                if (n <= 0) return fail(error, "linear physical extent must be positive");
+                physical.push_back(uint64_t(n));
+              }
+              for (auto n : logicalShape) {
+                if (n <= 0) return fail(error, "linear logical extent must be positive");
+                logical.push_back(uint64_t(n));
+              }
+              for (auto n : basisValues) {
+                if (n < 0) return fail(error, "linear basis must be nonnegative");
+                bases.push_back(uint64_t(n));
+              }
+              LinearLayout linear;
+              PhysicalLayout parsed;
+              if (!LinearLayout::create(physical, logical, bases, linear, error) ||
+                  !PhysicalLayout::fromLinearLayout(linear, parsed, error))
+                return false;
+              fragment.physicalLayout = std::move(parsed);
+            } else {
+            for (const auto &field : *layout)
+              if (field.first != "kind" && field.first != "axis_order" &&
+                  field.first != "axis_factors" && field.first != "inner_factors")
+                return fail(error, "unknown physical_layout field");
+            std::vector<int64_t> orderValues;
+            if (!kind || *kind != "split-permutation" ||
+                !numbers(*layout, "axis_order", orderValues))
+              return fail(error, "invalid typed packing layout kind/order");
+            std::vector<uint64_t> shape;
+            std::vector<size_t> order;
+            for (auto n : fragment.sourceExtents) {
+              if (n <= 0)
+                return fail(error, "typed packing requires positive extents");
+              shape.push_back(uint64_t(n));
+            }
+            for (auto n : orderValues) {
+              if (n < 0)
+                return fail(error, "negative packing axis");
+              order.push_back(size_t(n));
+            }
+            PhysicalLayout parsed;
+            if (auto *factors = layout->getArray("axis_factors")) {
+              if (layout->get("inner_factors"))
+                return fail(error, "packing factor schemas are exclusive");
+              std::vector<std::vector<uint64_t>> dimensions;
+              for (const auto &dimension : *factors) {
+                auto *entries = dimension.getAsArray();
+                if (!entries)
+                  return fail(error, "axis_factors must contain arrays");
+                std::vector<uint64_t> values;
+                for (const auto &entry : *entries) {
+                  auto n = entry.getAsInteger();
+                  if (!n || *n <= 0)
+                    return fail(error, "packing factors must be positive integers");
+                  values.push_back(uint64_t(*n));
+                }
+                dimensions.push_back(std::move(values));
+              }
+              if (!PhysicalLayout::createFactored(shape, dimensions, order,
+                                                   parsed, error))
+                return false;
+            } else {
+              std::vector<int64_t> innerValues;
+              if (layout->get("axis_factors") ||
+                  !numbers(*layout, "inner_factors", innerValues))
+                return fail(error, "packing layout requires valid factors");
+              std::vector<uint64_t> inner;
+              for (auto n : innerValues) {
+                if (n <= 0)
+                  return fail(error, "packing factors must be positive");
+                inner.push_back(uint64_t(n));
+              }
+              if (!PhysicalLayout::create(shape, inner, order, parsed, error))
+                return false;
+            }
+            fragment.physicalLayout = std::move(parsed);
+            }
+          } else if (f->get("physical_layout"))
+            return fail(error, "physical_layout must be an object");
           input.fragments.push_back(std::move(fragment));
         }
         for (auto &input : packed) {
@@ -1332,6 +1500,8 @@ struct ProgramOperatorMappingDomain {
   std::vector<size_t> sourceGroups;
   std::vector<std::vector<std::map<size_t, size_t>>> choiceSourceOwners;
   std::vector<std::vector<SerialChoiceSummary>> serialChoices;
+  std::vector<SerialChoiceSummary> implementationStorage;
+  size_t sourceOperatorCount = 0;
   std::map<std::string, size_t> resourceIndices;
   std::vector<DenseInvocationSummary> denseInvocations;
   std::vector<std::vector<ChoiceDependencyFrontier>> dependencyFrontiers;
@@ -1341,8 +1511,9 @@ struct ProgramOperatorMappingDomain {
 } // namespace orbit::taskflow
 static ProgramSearchEvaluation evaluateSerialStorageProjection(
     const ProgramOperatorMappingDomain &, const std::vector<size_t> &,
-    std::vector<int64_t> *persistentTotals = nullptr);
-bool orbit::taskflow::prepareProgramOperatorMappingDomain(
+    std::vector<int64_t> *persistentTotals = nullptr,
+    const std::vector<size_t> *selected = nullptr);
+static bool prepareMappingDomain(
     const ProgramOperatorSource &source,
     const std::vector<ProgramOperatorImplementation> &implementations,
     const std::vector<ProgramOperatorChoiceGroup> &groups,
@@ -1351,18 +1522,27 @@ bool orbit::taskflow::prepareProgramOperatorMappingDomain(
     llvm::StringRef hostMemory,
     std::shared_ptr<const ProgramOperatorMappingDomain> &result,
     std::string &error,
-    const ProgramOperatorInvocationControlModel *controlModel) {
+    const ProgramOperatorInvocationControlModel *controlModel,
+    bool selectionDomain,
+    const std::function<void(llvm::StringRef)> &progress = {}) {
+  auto phase = [&](llvm::StringRef name) {
+    if (progress)
+      progress(name);
+  };
   bool readyDomain =
       std::any_of(variants.begin(), variants.end(), [](const auto &entry) {
         return entry.second.executionPolicy == "source-dependency-ready";
       });
   j::Value certificate = nullptr;
+  phase("catalogue-certification-begin");
   if (registrationIdentity.empty() || !programMemory(target, hostMemory) ||
       !validateMemoryArchitecture(target, error) ||
       !certifyProgramOperatorChoices(source, implementations, groups,
                                      certificate, error, readyDomain))
     return fail(error, "cannot certify mapping domain: " + error);
+  phase("catalogue-certification-end");
   auto domain = std::make_shared<ProgramOperatorMappingDomain>();
+  domain->sourceOperatorCount = source.operators.size();
   domain->registrationIdentity = registrationIdentity.str();
   if (controlModel)
     domain->controlModel = *controlModel;
@@ -1372,8 +1552,9 @@ bool orbit::taskflow::prepareProgramOperatorMappingDomain(
   domain->target.links = target.links;
   domain->implementations = implementations;
   domain->groups = groups;
-  domain->sourceGroups.assign(source.operators.size(), SIZE_MAX);
-  if (readyDomain) {
+  if (!selectionDomain)
+    domain->sourceGroups.assign(source.operators.size(), SIZE_MAX);
+  if (readyDomain && !selectionDomain) {
     for (size_t g = 0; g < groups.size(); ++g) {
       std::vector<std::map<size_t, size_t>> choices;
       for (const auto &choice : groups[g].choices) {
@@ -1416,6 +1597,7 @@ bool orbit::taskflow::prepareProgramOperatorMappingDomain(
     bytes[v] = size;
   }
   std::vector<std::vector<size_t>> semanticDependencies;
+  phase("source-dependencies-begin");
   bool sourceDependencyReady =
       std::any_of(variants.begin(), variants.end(), [](const auto &entry) {
         return entry.second.executionPolicy == "source-dependency-ready";
@@ -1423,10 +1605,12 @@ bool orbit::taskflow::prepareProgramOperatorMappingDomain(
   if (sourceDependencyReady &&
       !programOperatorSourceDependencies(source, semanticDependencies, error))
     return false;
+  phase("source-dependencies-end");
   domain->sourceDependencyReady = sourceDependencyReady;
   ProgramOperatorMapping registration;
   registration.registrationIdentity = registrationIdentity.str();
   registration.controlModel = domain->controlModel;
+  phase("immutable-boundaries-begin");
   for (const auto &impl : implementations) {
     auto variant = variants.find(impl.id);
     const auto *resource = programResource(target, impl.resource);
@@ -1511,7 +1695,8 @@ bool orbit::taskflow::prepareProgramOperatorMappingDomain(
     }
     domain->boundaryAllocations.push_back(std::move(allocations));
   }
-  if (readyDomain) {
+  phase("immutable-boundaries-end");
+  if (readyDomain && !selectionDomain) {
     domain->dependencyFrontiers.resize(implementations.size());
     for (size_t i = 0; i < implementations.size(); ++i) {
       std::map<size_t, std::vector<size_t>> groupedPredecessors;
@@ -1551,8 +1736,10 @@ bool orbit::taskflow::prepareProgramOperatorMappingDomain(
     groupBindings.push_back(
         j::Object{{"id", group.id}, {"choices", std::move(choices)}});
   }
+  phase("domain-identity-begin");
   domain->identity = staticFingerprint(
       j::Object{{"source_id", source.sourceId},
+                {"source_contract", staticFingerprint(source.document)},
                 {"host_memory", hostMemory.str()},
                 {"source_abi_certificate", std::move(certificate)},
                 {"registration", serializeProgramOperatorMapping(registration)},
@@ -1560,6 +1747,7 @@ bool orbit::taskflow::prepareProgramOperatorMappingDomain(
                  serializeProgramOperatorSelection(implementationCosts)},
                 {"choice_bindings", std::move(groupBindings)},
                 {"architecture", serializeMemoryArchitecture(target)}});
+  phase("domain-identity-end");
   // Source coverage and ABI have already been certified. The runtime contract
   // is synchronous, so resource-calendar legality is exactly the conjunction
   // of local invocation reservations; live storage remains a JOINT condition.
@@ -1638,7 +1826,17 @@ bool orbit::taskflow::prepareProgramOperatorMappingDomain(
     invocationErrors[i] = std::move(invalid);
   }
   std::map<std::string, size_t> allocationIndices;
-  for (const auto &group : groups) {
+  phase("immutable-storage-summaries-begin");
+  auto summaryGroups = groups;
+  if (selectionDomain) {
+    // Singleton invocation summaries share the same global allocation identity
+    // table. These are facts about registered invocations, not cover choices.
+    ProgramOperatorChoiceGroup singletons;
+    for (size_t i = 0; i < implementations.size(); ++i)
+      singletons.choices.push_back({i});
+    summaryGroups.push_back(std::move(singletons));
+  }
+  for (const auto &group : summaryGroups) {
     std::vector<SerialChoiceSummary> choices;
     for (const auto &choice : group.choices) {
       SerialChoiceSummary summary;
@@ -1711,10 +1909,56 @@ bool orbit::taskflow::prepareProgramOperatorMappingDomain(
         summary.allocations.push_back(reservation.second);
       choices.push_back(std::move(summary));
     }
-    domain->serialChoices.push_back(std::move(choices));
+    if (selectionDomain && domain->serialChoices.size() == groups.size())
+      domain->implementationStorage = std::move(choices);
+    else
+      domain->serialChoices.push_back(std::move(choices));
   }
   result = std::move(domain);
+  phase("immutable-storage-summaries-end");
   return true;
+}
+bool orbit::taskflow::prepareProgramOperatorMappingDomain(
+    const ProgramOperatorSource &source,
+    const std::vector<ProgramOperatorImplementation> &implementations,
+    const std::vector<ProgramOperatorChoiceGroup> &groups,
+    const std::map<std::string, ProgramOperatorExecutionVariant> &variants,
+    llvm::StringRef registrationIdentity, const StaticConfig &target,
+    llvm::StringRef hostMemory,
+    std::shared_ptr<const ProgramOperatorMappingDomain> &result,
+    std::string &error,
+    const ProgramOperatorInvocationControlModel *controlModel) {
+  return prepareMappingDomain(source, implementations, groups, variants,
+                              registrationIdentity, target, hostMemory, result,
+                              error, controlModel, false);
+}
+bool orbit::taskflow::prepareProgramOperatorSelectionDomain(
+    const ProgramOperatorSource &source,
+    const std::vector<ProgramOperatorImplementation> &implementations,
+    const std::map<std::string, ProgramOperatorExecutionVariant> &variants,
+    llvm::StringRef registrationIdentity, const StaticConfig &target,
+    llvm::StringRef hostMemory, const std::vector<size_t> &baseline,
+    std::shared_ptr<const ProgramOperatorMappingDomain> &result,
+    std::string &error,
+    const ProgramOperatorInvocationControlModel *controlModel,
+    const std::function<void(llvm::StringRef)> &progress) {
+  if (progress)
+    progress("source-validation-begin");
+  if (!checkProgramOperatorSource(source, error))
+    return false;
+  if (progress)
+    progress("source-validation-end");
+  ProgramOperatorChoiceGroup group;
+  group.id = "selection-domain-baseline";
+  group.choiceIds = {"baseline"};
+  group.choices = {baseline};
+  return prepareMappingDomain(source, implementations, {group}, variants,
+                              registrationIdentity, target, hostMemory, result,
+                              error, controlModel, true, progress);
+}
+std::string orbit::taskflow::programOperatorMappingDomainIdentity(
+    const ProgramOperatorMappingDomain &domain) {
+  return domain.identity;
 }
 static ProgramSearchEvaluation evaluateMappingDomainCalendar(
     const ProgramOperatorMappingDomain &domain,
@@ -2065,9 +2309,11 @@ static ProgramSearchEvaluation
 evaluateDenseReadyCalendar(const ProgramOperatorMappingDomain &domain,
                            const std::vector<size_t> &choices,
                            llvm::StringRef priorityPolicy,
-                           const std::vector<size_t> *priorityKeys) {
+                           const std::vector<size_t> *priorityKeys,
+                           const std::vector<size_t> *directSelection = nullptr) {
   std::vector<int64_t> persistent;
-  auto result = evaluateSerialStorageProjection(domain, choices, &persistent);
+  auto result = evaluateSerialStorageProjection(domain, choices, &persistent,
+                                                 directSelection);
   if (!result.feasible)
     return result;
   auto reject = [&](const std::string &reason) {
@@ -2084,10 +2330,13 @@ evaluateDenseReadyCalendar(const ProgramOperatorMappingDomain &domain,
       priorityPolicy != "longest-first")
     return reject("unknown ready-priority policy");
   std::vector<size_t> selected;
-  for (size_t g = 0; g < choices.size(); ++g) {
-    const auto &members = domain.groups[g].choices[choices[g]];
-    selected.insert(selected.end(), members.begin(), members.end());
-  }
+  if (directSelection)
+    selected = *directSelection;
+  else
+    for (size_t g = 0; g < choices.size(); ++g) {
+      const auto &members = domain.groups[g].choices[choices[g]];
+      selected.insert(selected.end(), members.begin(), members.end());
+    }
   std::sort(selected.begin(), selected.end(), [&](size_t a, size_t b) {
     return domain.implementations[a].operators.front() <
            domain.implementations[b].operators.front();
@@ -2098,16 +2347,31 @@ evaluateDenseReadyCalendar(const ProgramOperatorMappingDomain &domain,
   for (size_t i = 0; i < n; ++i)
     eventForImplementation[selected[i]] = i;
   std::vector<std::vector<size_t>> dependencies(n);
+  std::vector<size_t> sourceOwner;
+  if (directSelection) {
+    sourceOwner.assign(domain.sourceOperatorCount, SIZE_MAX);
+    for (size_t i = 0; i < n; ++i)
+      for (size_t op : domain.implementations[selected[i]].operators)
+        sourceOwner[op] = i;
+  }
   for (size_t i = 0; i < n; ++i) {
     auto &predecessors = dependencies[i];
-    for (const auto &frontier : domain.dependencyFrontiers[selected[i]])
-      for (size_t implementation :
-           frontier.ownersByChoice[choices[frontier.group]]) {
-        size_t event = eventForImplementation[implementation];
-        if (event == SIZE_MAX)
-          return reject("cached predecessor has no selected implementation");
+    if (directSelection) {
+      for (size_t op : domain.implementationPredecessors[selected[i]]) {
+        size_t event = sourceOwner[op];
+        if (event == SIZE_MAX || event == i)
+          return reject("source predecessor has no selected implementation");
         predecessors.push_back(event);
       }
+    } else
+      for (const auto &frontier : domain.dependencyFrontiers[selected[i]])
+        for (size_t implementation :
+             frontier.ownersByChoice[choices[frontier.group]]) {
+          size_t event = eventForImplementation[implementation];
+          if (event == SIZE_MAX)
+            return reject("cached predecessor has no selected implementation");
+          predecessors.push_back(event);
+        }
     std::sort(predecessors.begin(), predecessors.end());
     predecessors.erase(std::unique(predecessors.begin(), predecessors.end()),
                        predecessors.end());
@@ -2352,12 +2616,43 @@ ProgramSearchEvaluation orbit::taskflow::evaluateProgramOperatorMappingDomain(
   }
   return evaluateSerialStorageProjection(domain, choices);
 }
+ProgramSearchEvaluation orbit::taskflow::evaluateProgramOperatorSelectionDomain(
+    const ProgramOperatorMappingDomain &domain,
+    const std::vector<size_t> &selected, llvm::StringRef priority,
+    const std::vector<size_t> *priorityKeys) {
+  ProgramSearchEvaluation rejected;
+  auto reject = [&](const char *why) {
+    rejected.message = why;
+    return rejected;
+  };
+  if (domain.implementationStorage.size() != domain.implementations.size())
+    return reject("domain was not prepared for direct selection evaluation");
+  std::vector<bool> covered(domain.sourceOperatorCount);
+  for (size_t i : selected) {
+    if (i >= domain.implementations.size())
+      return reject("selected implementation index outside catalogue");
+    for (size_t op : domain.implementations[i].operators) {
+      if (covered[op])
+        return reject("selected implementations overlap source coverage");
+      covered[op] = true;
+    }
+  }
+  if (!std::all_of(covered.begin(), covered.end(), [](bool x) { return x; }))
+    return reject("selected implementations omit source coverage");
+  if (domain.sourceDependencyReady)
+    return evaluateDenseReadyCalendar(domain, {}, priority, priorityKeys,
+                                      &selected);
+  if (priority != "source-order" || priorityKeys)
+    return reject("synchronous domain has no registered ready-priority search");
+  return evaluateSerialStorageProjection(domain, {}, nullptr, &selected);
+}
 static ProgramSearchEvaluation
 evaluateSerialStorageProjection(const ProgramOperatorMappingDomain &domain,
                                 const std::vector<size_t> &groupChoices,
-                                std::vector<int64_t> *persistentTotals) {
+                                std::vector<int64_t> *persistentTotals,
+                                const std::vector<size_t> *selected) {
   ProgramSearchEvaluation result;
-  if (groupChoices.size() != domain.serialChoices.size()) {
+  if (!selected && groupChoices.size() != domain.serialChoices.size()) {
     result.message = "certified serial calendar: group choice count mismatch";
     return result;
   }
@@ -2379,10 +2674,13 @@ evaluateSerialStorageProjection(const ProgramOperatorMappingDomain &domain,
     result.message = "certified serial calendar: " + message;
     return result;
   };
-  for (size_t g = 0; g < groupChoices.size(); ++g) {
-    if (groupChoices[g] >= domain.serialChoices[g].size())
+  const size_t summaryCount = selected ? selected->size() : groupChoices.size();
+  for (size_t g = 0; g < summaryCount; ++g) {
+    if (!selected && groupChoices[g] >= domain.serialChoices[g].size())
       return reject("group choice out of bounds");
-    const auto &choice = domain.serialChoices[g][groupChoices[g]];
+    const auto &choice = selected
+                             ? domain.implementationStorage[(*selected)[g]]
+                             : domain.serialChoices[g][groupChoices[g]];
     if (!choice.valid) {
       result.feasibilityKnown = choice.feasibilityKnown;
       return reject(choice.error);

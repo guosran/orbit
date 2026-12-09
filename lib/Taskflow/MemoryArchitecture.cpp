@@ -1,5 +1,8 @@
 #include "Taskflow/GenericMapping.h"
 #include "Taskflow/ProgramTargetBinding.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/SHA256.h"
+#include "llvm/Support/raw_ostream.h"
 #include <algorithm>
 #include <cmath>
 #include <functional>
@@ -603,4 +606,12 @@ bool orbit::taskflow::getGenericTargetCapabilities(const V &config,
       staticFingerprint(O{{"memory", serializeGenericMemory(b)},
                           {"capabilities", serializeGenericCapabilities(c)}});
   return checkGenericCapabilities(b, c, e);
+}
+
+std::string orbit::taskflow::staticFingerprint(const llvm::json::Value &v) {
+  std::string s;
+  llvm::raw_string_ostream os(s);
+  os << v;
+  auto d = llvm::SHA256::hash(llvm::arrayRefFromStringRef(s));
+  return llvm::toHex(d, true);
 }

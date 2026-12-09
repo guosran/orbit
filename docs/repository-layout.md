@@ -30,6 +30,23 @@ Historical CMake caches are archives with absolute paths; a fresh reproduction c
 
 The migration does not rewrite original plans, commands, golden model output, source snapshots, numerical arrays or timing logs. An independent migration receipt records old/new locations and hash checks. Eighty pre-move identity anchors and offline audits of the existing candidate and M128 outputs were verified after the move. Full local archives and build products are excluded from Git; source, small golden fixtures and portable reports are versioned in the appropriate repository.
 
+## Archived development history
+
+The former root `agent.md` / `agents.md` progress logs and superseded Qwen
+campaign prototypes are preserved at Git revision
+[`e850af2ae623`](https://github.com/guosran/orbit/tree/e850af2ae623f00c64e18aab772496e7776a2f76).
+Their architecture overview is maintained in [README](../README.md),
+[public mapping](taskflow-program-mapping.md) and the versioned interface docs.
+Use the matching historical source checkout to replay old receipts: current
+fixes intentionally change source identities and semantic admission rules.
+
+The original host also keeps the complete tracked source snapshot at
+`../orbit-artifact/.work/source-snapshots/orbit-e850af2ae623-before-review-cleanup.tar.gz`
+(SHA-256 `d2ae22c18415512c2d02a976dae21dba87e3d30625bebd445aeaea4c11e4f38e`),
+with its per-file manifest. All 834 archive members were checked before removal.
+This snapshot preserves code and progress logs; hardware measurements, frozen
+executables and raw arrays remain in their original artifact archives.
+
 ## Reproduction
 
 Compiler-only: `scripts/build-core.sh BUILD_DIR`, or `python3 test/run_core_regressions.py --tool TOOL --output NEW_DIR`.

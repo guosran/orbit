@@ -10,6 +10,7 @@ from pathlib import Path
 import tempfile
 import shutil
 import subprocess
+import sys
 import types
 import unittest
 
@@ -260,6 +261,8 @@ class ConfigurationReceiptContracts(unittest.TestCase):
 class InvocationOwnership(unittest.TestCase):
     def prepared(self, fail_wait=False, with_order_only=False):
         prepared = EXECUTOR.Prepared.__new__(EXECUTOR.Prepared)
+        prepared._active_run = None
+        prepared._failed = prepared._closed = prepared._quarantined = False
         prepared.np = np
         prepared.manifest = dict(storage=[
             dict(index=0, name="A", role="input", dtype="f32"),
@@ -280,6 +283,7 @@ class InvocationOwnership(unittest.TestCase):
         class Run:
             def __init__(self, kernel):
                 self.kernel = kernel
+                self.status = 1
                 events.append(("construct", kernel))
 
             def set_arg(self, ordinal, bo):
@@ -296,6 +300,10 @@ class InvocationOwnership(unittest.TestCase):
                     np.add(prepared.arrays[0], 1, out=prepared.arrays[1])
                 else:
                     np.add(prepared.arrays[1], 3, out=prepared.arrays[2])
+                self.status = 4
+
+            def state(self):
+                return self.status
 
         prepared.xrt = types.SimpleNamespace(
             run=Run, xclBOSyncDirection=types.SimpleNamespace(
@@ -361,6 +369,8 @@ class InvocationOwnership(unittest.TestCase):
 
     def multi_configuration(self, fail_second=False):
         prepared = EXECUTOR.Prepared.__new__(EXECUTOR.Prepared)
+        prepared._active_run = None
+        prepared._failed = prepared._closed = prepared._quarantined = False
         prepared.np = np
         prepared.manifest = dict(storage=[
             dict(index=0, name="A", role="input", dtype="f32"),
@@ -383,6 +393,7 @@ class InvocationOwnership(unittest.TestCase):
         class Run:
             def __init__(self, kernel):
                 self.kernel = kernel
+                self.status = 1
                 events.append(("construct", kernel))
 
             def set_arg(self, ordinal, bo):
@@ -403,6 +414,10 @@ class InvocationOwnership(unittest.TestCase):
                     np.multiply(device[1], 3, out=device[2])
                 else:
                     raise AssertionError("later configuration must not run")
+                self.status = 4
+
+            def state(self):
+                return self.status
 
         prepared.xrt = types.SimpleNamespace(run=Run, xclBOSyncDirection=types.SimpleNamespace(
             XCL_BO_SYNC_BO_TO_DEVICE="to", XCL_BO_SYNC_BO_FROM_DEVICE="from"))
@@ -449,6 +464,171 @@ class InvocationOwnership(unittest.TestCase):
         self.assertEqual(events[-1], ("wait2", "first"))
         self.assertFalse(any(event[0] == "cpu" or event[-1] == "from"
                              for event in events))
+
+
+class FailedCommandOwnership(unittest.TestCase):
+    def prepared(self, failure=None, drained_state=4, initial_state=4, unreadable=False, drain_failure=None):
+        prepared = EXECUTOR.Prepared.__new__(EXECUTOR.Prepared)
+        prepared._active_run = None
+        prepared._failed = prepared._closed = prepared._quarantined = False
+        prepared.np = np
+        prepared.arrays, prepared.bos = {}, {0: object()}
+        prepared.owners = [object()]
+        prepared.manifest = dict(storage=[])
+        events = []
+
+        class Run:
+            def __init__(self, kernel):
+                self.status = 1
+                self.waits = 0
+
+            def set_arg(self, *unused):
+                pass
+
+            def start(self):
+                events.append("start")
+                if failure == "start":
+                    raise RuntimeError("start failed after possible submit")
+
+            def wait2(self):
+                self.waits += 1
+                events.append("wait2")
+                if failure in ("wait", "interrupt") and self.waits == 1:
+                    if failure == "interrupt":
+                        raise KeyboardInterrupt()
+                    raise RuntimeError("wait failed")
+                self.status = initial_state if self.waits == 1 and failure != "start" else drained_state
+                if drain_failure and (self.waits > 1 or failure == "start"):
+                    raise drain_failure()
+
+            def state(self):
+                if unreadable:
+                    raise RuntimeError("state unavailable")
+                return self.status
+
+        class BO:
+            def sync(self, direction):
+                events.append("readback")
+
+        class Runner:
+            def unload(self):
+                events.append("unload")
+
+        prepared.xrt = types.SimpleNamespace(run=Run, xclBOSyncDirection=types.SimpleNamespace(
+            XCL_BO_SYNC_BO_TO_DEVICE="to", XCL_BO_SYNC_BO_FROM_DEVICE="from"))
+        prepared.runners = [Runner()]
+        prepared.steps = [(dict(index=0, device="npu"), (["kernel"], [], [], [BO()]))]
+        return prepared, events
+
+    def test_completed_wait_permits_readback_and_idempotent_release(self):
+        prepared, events = self.prepared()
+        prepared.one({})
+        self.assertEqual(events, ["start", "wait2", "readback"])
+        self.assertIsNone(prepared._active_run)
+        prepared.close()
+        prepared.close()
+        self.assertEqual(events[-1], "unload")
+        self.assertEqual(events.count("unload"), 1)
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            prepared.one({})
+
+    def test_post_submit_failures_drain_before_releasing_any_owner(self):
+        for failure in ("start", "wait", "interrupt"):
+            with self.subTest(failure=failure):
+                prepared, events = self.prepared(failure=failure)
+                with self.assertRaises(KeyboardInterrupt if failure == "interrupt" else RuntimeError):
+                    prepared.one({})
+                self.assertIsNotNone(prepared._active_run)
+                self.assertNotIn("readback", events)
+                with self.assertRaisesRegex(RuntimeError, "failed invocation"):
+                    prepared.one({})
+                prepared.close()
+                self.assertEqual(events[-2:], ["wait2", "unload"])
+                self.assertFalse(prepared.owners)
+                self.assertFalse(prepared.bos)
+
+    def test_terminal_errors_fail_execution_but_allow_safe_release(self):
+        for status in (5, 6):
+            with self.subTest(status=status):
+                prepared, events = self.prepared(initial_state=status)
+                with self.assertRaisesRegex(RuntimeError, "COMPLETED"):
+                    prepared.one({})
+                prepared.close()
+                self.assertEqual(events, ["start", "wait2", "unload"])
+
+    def test_drain_exception_releases_only_after_terminal_state_is_observed(self):
+        prepared, events = self.prepared(failure="wait", drained_state=5, drain_failure=RuntimeError)
+        with self.assertRaises(RuntimeError):
+            prepared.one({})
+        prepared.close()
+        self.assertEqual(events, ["start", "wait2", "wait2", "unload"])
+
+        prepared, events = self.prepared(failure="start", drained_state=1, drain_failure=KeyboardInterrupt)
+        with self.assertRaises(RuntimeError):
+            prepared.one({})
+        with self.assertRaisesRegex(RuntimeError, "quarantined"):
+            prepared.close()
+        self.assertNotIn("unload", events)
+        self.assertIs(EXECUTOR._QUARANTINED.pop(), prepared)
+
+    def test_wait_returning_pending_is_not_accepted_as_success(self):
+        prepared, events = self.prepared(initial_state=1)
+        with self.assertRaisesRegex(RuntimeError, "COMPLETED"):
+            prepared.one({})
+        self.assertNotIn("readback", events)
+        prepared.close()
+        self.assertEqual(events, ["start", "wait2", "wait2", "unload"])
+
+    def test_unproven_command_quarantines_the_entire_prepared_program(self):
+        import weakref
+        for unreadable, status in ((False, 1), (False, 8), (False, 9), (True, 4)):
+            with self.subTest(unreadable=unreadable, status=status):
+                prepared, events = self.prepared(failure="wait", drained_state=status, unreadable=unreadable)
+                with self.assertRaises(RuntimeError):
+                    prepared.one({})
+                active = prepared._active_run
+                owners, bos, runners = prepared.owners, prepared.bos, prepared.runners
+                with self.assertRaisesRegex(RuntimeError, "quarantined"):
+                    prepared.close()
+                self.assertIs(EXECUTOR._QUARANTINED[-1], prepared)
+                self.assertIs(prepared._active_run, active)
+                self.assertTrue(owners and bos and runners and prepared.steps)
+                self.assertNotIn("unload", events)
+                prepared.close()
+                self.assertEqual(events.count("wait2"), 2)
+                with self.assertRaises(RuntimeError):
+                    prepared.one({})
+                reference = weakref.ref(prepared)
+                del prepared
+                self.assertIsNotNone(reference())
+                # These owners are device-free fakes; remove only this fixture.
+                EXECUTOR._QUARANTINED.pop()
+
+
+class NumericReferenceContracts(unittest.TestCase):
+    def test_exact_reference_abi_and_real_numeric_failure(self):
+        value = np.ones((2, 3), np.float32)
+        self.assertEqual(EXECUTOR.check_outputs({"Y": value}, {"Y": value.copy()}, 0, 0), {"Y": True})
+        for reference in (np.array(1, np.float32), np.ones((2, 3), np.float64)):
+            with self.assertRaisesRegex(ValueError, "shape/dtype"):
+                EXECUTOR.check_outputs({"Y": value}, {"Y": reference}, 0, 0)
+        self.assertEqual(EXECUTOR.check_outputs({"Y": value}, {"Y": value * 2}, 0, 0), {"Y": False})
+
+    def test_bf16_reference_payload_bits_preserve_exact_typed_abi(self):
+        from ml_dtypes import bfloat16
+        value = np.ones((2, 3), dtype=bfloat16)
+        self.assertEqual(EXECUTOR.check_outputs({"Y": value}, {"Y": value.view(np.uint16)}, 0, 0), {"Y": True})
+
+    def test_nonfinite_or_negative_tolerance_rejected_before_preparation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for flag in ("--atol", "--rtol"):
+                for value in ("nan", "inf", "-1"):
+                    output = Path(directory) / (flag[2:] + value)
+                    result = subprocess.run([sys.executable, str(ROOT / "scripts/execute-heterogeneous.py"),
+                                             "--output", str(output), flag, value], capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("finite nonnegative tolerances", result.stderr)
+                    self.assertFalse(output.exists())
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@
 #include "Taskflow/NativeTransforms.h"
 #include "Taskflow/ProgramAllHeterogeneousCost.h"
 #include "Taskflow/ProgramAllSearch.h"
+#include "Taskflow/ProgramDataRetention.h"
 #include "Taskflow/ProgramHeterogeneousSearch.h"
 #include "Taskflow/ProgramInvocationEvaluation.h"
 #include "Taskflow/ProgramJointMILP.h"
@@ -15,6 +16,11 @@
 #include "Taskflow/ProgramRegionCompositeCost.h"
 #include "Taskflow/ProgramRuntimeCompatibility.h"
 #include "Taskflow/Search.h"
+#include "Taskflow/TaskflowFission.h"
+#include "Taskflow/TaskflowFusion.h"
+#include "Taskflow/TaskflowSourceNormalization.h"
+#include "Taskflow/TaskflowSpecialization.h"
+#include "Taskflow/TaskflowTiling.h"
 #ifdef ORBIT_ENABLE_AIR
 #include "Taskflow/AIRBackend.h"
 #include "Taskflow/NPUIndependentShards.h"
@@ -24,7 +30,6 @@
 #include "Taskflow/ProgramJointAIR.h"
 #include "Taskflow/ProgramMatrixRuntime.h"
 #endif
-#include "Taskflow/StaticMapping.h"
 #include "Taskflow/StructuredProgram.h"
 #include "TaskflowDialect/TaskflowDialect.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
@@ -36,6 +41,9 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/Verifier.h"
+#include "mlir/Pass/Pass.h"
+#include "mlir/Pass/PassManager.h"
+#include "mlir/Pass/PassRegistry.h"
 #ifdef ORBIT_ENABLE_AIR
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Pass/Pass.h"
@@ -60,6 +68,22 @@ static cl::opt<std::string>
     planFile("emit-plan", cl::desc("Write versioned execution plan"));
 static cl::opt<std::string>
     mlirFile("emit-mlir", cl::desc("Write materialized canonical Taskflow"));
+static cl::opt<std::string> sourcePassPipeline(
+    "source-pass-pipeline",
+    cl::desc("Apply backend-independent Taskflow transforms to MLIR source"));
+static cl::opt<bool> normalizeSource(
+    "normalize-taskflow-source",
+    cl::desc("Replay-check canonical counter source as affine physical IR"));
+static cl::opt<std::string> sourceNormalizationWitness(
+    "source-normalization-witness",
+    cl::desc("Required normalization witness JSON output; separate from source "
+             "identity"));
+static cl::opt<std::string> specializeArguments(
+    "specialize-arguments",
+    cl::desc("Actual runtime function/argument JSON profile"));
+static cl::opt<std::string> specializationWitness(
+    "specialization-witness",
+    cl::desc("Required guarded source-specialization witness"));
 static cl::opt<int64_t> tm("tile-m", cl::init(0)), tn("tile-n", cl::init(0)),
     tk("tile-k", cl::init(0));
 static cl::opt<bool> fuse("fuse", cl::init(false)),
@@ -76,11 +100,11 @@ static cl::opt<std::string> backend("backend", cl::init("npu")),
 static cl::opt<int64_t> searchRounds("max-rounds", cl::init(2)),
     searchBudget("max-candidates", cl::init(9)),
     searchWidth("beam-width", cl::init(1));
-static cl::opt<bool>
-    staticMap("static-map", cl::init(false),
-              cl::desc("Native C++ static mapping from actual Taskflow MLIR"));
 static cl::opt<std::string> mappingOutput("mapping-output"),
-    checkMapping("check-mapping"), analysisOutput("analysis-output");
+    analysisOutput("analysis-output");
+static cl::opt<std::string> dataReuseSearchOutput(
+    "data-reuse-search-output",
+    cl::desc("Search whole-task region/memory retention and write its report"));
 static cl::opt<std::string> publicEvaluation(
     "public-program-evaluation",
     cl::desc("Replay a frozen complete public candidate, without search")),
@@ -112,6 +136,9 @@ static cl::opt<std::string> programRuntimeContract(
 static cl::opt<std::string> airOutput("air-output"), checkAIR("check-air"),
     checkAIE("check-aie"), implementationOutput("implementation-output"),
     implementationFactsOutput("implementation-facts-output");
+static cl::opt<int64_t> checkPlacedWave(
+    "check-placed-wave", cl::init(-1),
+    cl::desc("Check this source-derived physical wave with --check-aie"));
 static cl::opt<std::string>
     programTimingOutput("program-timing-output",
                         cl::desc("Export checked native features, composite "
@@ -198,6 +225,9 @@ static cl::opt<bool> jointLower(
 static cl::opt<double> jointSeconds("joint-seconds", cl::init(5));
 static cl::opt<int64_t> jointVariables("joint-max-variables", cl::init(100000));
 int main(int argc, char **argv) {
+  mlir::registerPass([] { return createTaskflowFissionPass(); });
+  mlir::registerPass([] { return createTaskflowFusionPass(); });
+  mlir::registerPass([] { return createTaskflowTilingPass(); });
   cl::ParseCommandLineOptions(argc, argv,
                               "ORBIT independent structured Taskflow core\n");
   mlir::DialectRegistry registry;
@@ -231,9 +261,151 @@ int main(int argc, char **argv) {
     llvm::errs() << "taskflow-opt: " << e << "\n";
     return 1;
   };
+  if (checkPlacedWave != -1 && checkAIE.empty())
+    return fatal("check-placed-wave requires check-aie");
   auto parse = [&](llvm::StringRef s) {
     return mlir::parseSourceString<mlir::ModuleOp>(s, &context);
   };
+  auto readJSON =
+      [&](const std::string &path) -> llvm::Expected<llvm::json::Value> {
+    auto b = llvm::MemoryBuffer::getFile(path);
+    if (!b)
+      return llvm::errorCodeToError(b.getError());
+    return llvm::json::parse((*b)->getBuffer());
+  };
+  auto writeJSON = [&](const std::string &path,
+                       const llvm::json::Value &value) {
+    if (path.empty()) {
+      llvm::outs() << llvm::formatv("{0:2}\n", value);
+      return true;
+    }
+    std::error_code ec;
+    llvm::raw_fd_ostream out(path, ec);
+    if (ec) {
+      error = ec.message();
+      return false;
+    }
+    out << llvm::formatv("{0:2}\n", value);
+    out.close();
+    if (!out.has_error())
+      return true;
+    error = path + ": " + out.error().message();
+    out.clear_error();
+    return false;
+  };
+  std::string normalizedSourceText, specializedSourceText;
+  if (!specializationWitness.empty() && specializeArguments.empty())
+    return fatal("specialization-witness requires specialize-arguments");
+  if (!specializeArguments.empty()) {
+    if (specializationWitness.empty() || search)
+      return fatal("argument specialization requires a witness and a separate "
+                   "source invocation");
+    auto profile = readJSON(specializeArguments);
+    if (!profile)
+      return fatal(llvm::toString(profile.takeError()));
+    std::string function;
+    std::vector<TaskflowArgumentBinding> arguments;
+    if (!parseTaskflowArgumentBindings(*profile, function, arguments, error))
+      return fatal(error);
+    auto source = parse(text);
+    mlir::OwningOpRef<mlir::ModuleOp> specialized;
+    TaskflowSpecializationWitness witness;
+    if (!source ||
+        failed(specializeTaskflowArguments(*source, function, arguments,
+                                           specialized, witness, error)) ||
+        failed(verifyTaskflowSpecialization(*source, *specialized, witness,
+                                            error)) ||
+        !checkTaskflowInvocationArguments(witness, arguments, error) ||
+        !writeJSON(specializationWitness,
+                   serializeTaskflowSpecialization(witness)))
+      return fatal(error);
+    llvm::raw_string_ostream stream(specializedSourceText);
+    specialized->print(stream, mlir::OpPrintingFlags().printGenericOpForm());
+    stream.flush();
+    text = specializedSourceText;
+  }
+  if (!sourceNormalizationWitness.empty() && !normalizeSource)
+    return fatal(
+        "source-normalization-witness requires normalize-taskflow-source");
+  if (!sourcePassPipeline.empty() || normalizeSource ||
+      !specializeArguments.empty()) {
+    bool continueToMapping =
+        (normalizeSource || !specializeArguments.empty()) &&
+        (genericAnalyze || genericMap || lowerAIR || !lowerProgram.empty() ||
+         !checkAIE.empty());
+    if (search || !planFile.empty() ||
+        (!normalizeSource && specializeArguments.empty() &&
+         (genericAnalyze || genericMap || lowerAIR)))
+      return fatal("source transforms require an explicit normalized generic "
+                   "analysis/mapping path or a separate source-IR invocation");
+    if (normalizeSource && sourceNormalizationWitness.empty())
+      return fatal(
+          "normalize-taskflow-source requires source-normalization-witness");
+    auto module = parse(text);
+    mlir::PassManager manager(&context);
+    if (!sourcePassPipeline.empty()) {
+      // Parse the complete anchored pipeline. Adding builtin.module(...) to
+      // an existing module manager would silently look for a nested module.
+      auto pipeline = mlir::parsePassPipeline(sourcePassPipeline);
+      if (failed(pipeline))
+        return fatal("invalid anchored Taskflow source pass pipeline");
+      static_cast<mlir::OpPassManager &>(manager) = std::move(*pipeline);
+    }
+    if (!module ||
+        (!sourcePassPipeline.empty() && failed(manager.run(*module))) ||
+        failed(mlir::verify(*module)))
+      return fatal("Taskflow source transformation failed");
+    if (normalizeSource) {
+      mlir::OwningOpRef<mlir::ModuleOp> normalized;
+      TaskflowSourceNormalizationWitness witness;
+      if (failed(
+              normalizeTaskflowSource(*module, normalized, witness, error)) ||
+          failed(verifyTaskflowSourceNormalization(*module, *normalized,
+                                                   witness, error)))
+        return fatal(error);
+      std::error_code ec;
+      llvm::raw_fd_ostream out(sourceNormalizationWitness, ec);
+      if (ec)
+        return fatal(ec.message());
+      llvm::json::Value record = llvm::json::Object{
+          {"schema", witness.protocol},
+          {"source_fingerprint", witness.sourceFingerprint},
+          {"normalized_fingerprint", witness.normalizedFingerprint},
+          {"normalized_tasks", static_cast<int64_t>(witness.normalizedTasks)},
+          {"normalized_counters",
+           static_cast<int64_t>(witness.normalizedCounters)},
+          {"source_pass_pipeline", sourcePassPipeline.getValue()},
+          {"source_identity_role", "separate-from-physical-normalization"},
+          {"source_replay_verified", true}};
+      out << llvm::formatv("{0:2}\n", record);
+      out.close();
+      if (out.has_error())
+        return fatal(out.error().message());
+      module = std::move(normalized);
+    }
+    if (continueToMapping) {
+      llvm::raw_string_ostream stream(normalizedSourceText);
+      module->print(stream, mlir::OpPrintingFlags().printGenericOpForm());
+      stream.flush();
+      text = normalizedSourceText;
+    } else {
+      if (mlirFile.empty()) {
+        module->print(llvm::outs());
+        llvm::outs() << '\n';
+      } else {
+        std::error_code ec;
+        llvm::raw_fd_ostream out(mlirFile, ec);
+        if (ec)
+          return fatal(ec.message());
+        module->print(out);
+        out << '\n';
+        out.close();
+        if (out.has_error())
+          return fatal(out.error().message());
+      }
+      return 0;
+    }
+  }
   auto applyMappingOptions = [&](mlir::ModuleOp module) {
     if (programPartition) {
       if (programPartition < 1 || programPartition > INT32_MAX) {
@@ -266,33 +438,6 @@ int main(int argc, char **argv) {
       return false;
     }
     return normalizeNativeMappingChoice(module, error);
-  };
-  auto readJSON =
-      [&](const std::string &path) -> llvm::Expected<llvm::json::Value> {
-    auto b = llvm::MemoryBuffer::getFile(path);
-    if (!b)
-      return llvm::errorCodeToError(b.getError());
-    return llvm::json::parse((*b)->getBuffer());
-  };
-  auto writeJSON = [&](const std::string &path,
-                       const llvm::json::Value &value) {
-    if (path.empty()) {
-      llvm::outs() << llvm::formatv("{0:2}\n", value);
-      return true;
-    }
-    std::error_code ec;
-    llvm::raw_fd_ostream out(path, ec);
-    if (ec) {
-      error = ec.message();
-      return false;
-    }
-    out << llvm::formatv("{0:2}\n", value);
-    out.close();
-    if (!out.has_error())
-      return true;
-    error = path + ": " + out.error().message();
-    out.clear_error();
-    return false;
   };
   if (!programRuntimeContract.empty()) {
 #ifdef ORBIT_ENABLE_AIR
@@ -476,10 +621,8 @@ int main(int argc, char **argv) {
         };
     return true;
   };
-  auto emitGraph = [&](const ProgramGraph &graph) {
-    if (!checkProgramGraph(graph, error))
-      return false;
-    auto view = serializeProgramGraph(graph);
+  auto emitGraphViews = [&](const llvm::json::Value &view,
+                            llvm::StringRef dot) {
     if (!checkProgramGraphFile.empty()) {
       auto expected = readJSON(checkProgramGraphFile);
       if (!expected) {
@@ -501,9 +644,14 @@ int main(int argc, char **argv) {
         error = ec.message();
         return false;
       }
-      output << renderProgramGraphDOT(graph);
+      output << dot;
     }
     return true;
+  };
+  auto emitGraph = [&](const ProgramGraph &graph) {
+    return checkProgramGraph(graph, error) &&
+           emitGraphViews(serializeProgramGraph(graph),
+                          renderProgramGraphDOT(graph));
   };
   if (!heterogeneousProgramSearch.empty() ||
       !heterogeneousProgramAssignment.empty()) {
@@ -870,7 +1018,7 @@ int main(int argc, char **argv) {
       return fatal(error);
     return 0;
   }
-  const bool wantsGraph = !programTimingOutput.empty() || programGraph ||
+  const bool wantsGraph = !dataReuseSearchOutput.empty() || !programTimingOutput.empty() || programGraph ||
                           !programGraphOutput.empty() ||
                           !programGraphDOT.empty() ||
                           !checkProgramGraphFile.empty();
@@ -1328,11 +1476,56 @@ int main(int argc, char **argv) {
     return fatal("configure ORBIT_ENABLE_AIR=ON for direct AIR pass");
 #endif
   }
-  if (search && backend == "air" && text.ltrim().starts_with("module")) {
+  // JSON plans start with an object. Native MLIR may start with comments or
+  // generic operation syntax, so testing only the literal "module" would
+  // route valid source files through the unrelated structured-witness parser.
+  if (search && backend == "air" && !text.ltrim().starts_with("{")) {
     SearchOptions options{backend,      evaluator,        searchOutput,
                           targetConfig, searchCheckpoint, searchRounds,
                           searchBudget, searchWidth,      searchResume};
     options.nativeSourceMLIR = text.str();
+#ifdef ORBIT_ENABLE_AIR
+    options.nativeBackendIdentity = "taskflow-source-placed-air-v1";
+    options.nativeEvaluator = [&](llvm::StringRef source,
+                                  const llvm::json::Value &target,
+                                  llvm::StringRef, std::string &reason) {
+      auto candidate = parse(source);
+      if (!candidate)
+        return llvm::json::Value(llvm::json::Object{
+            {"status", "unsupported"}, {"reason", "invalid source"}});
+      if (!needsPlacedNPUImplementation(*candidate)) {
+        // This callback receives public source IR. The generic planner needs
+        // replay-checked affine/SCF bodies, while placed lowering consumes the
+        // original source to expand its replica and placement obligations.
+        mlir::OwningOpRef<mlir::ModuleOp> normalized;
+        TaskflowSourceNormalizationWitness witness;
+        if (mlir::failed(normalizeTaskflowSource(*candidate, normalized,
+                                                 witness, reason)) ||
+            mlir::failed(verifyTaskflowSourceNormalization(
+                *candidate, *normalized, witness, reason)))
+          return llvm::json::Value(llvm::json::Object{{"status", "unsupported"},
+                                                      {"reason", reason}});
+        std::string normalizedText;
+        llvm::raw_string_ostream output(normalizedText);
+        normalized->print(output);
+        output.flush();
+        return evaluateGenericMLIR(normalizedText, target, reason);
+      }
+      std::vector<mlir::OwningOpRef<mlir::ModuleOp>> implementations;
+      llvm::json::Value manifest = nullptr;
+      if (!lowerNPUPlacedProgramWaves(*candidate, target, implementations,
+                                      manifest, reason))
+        return llvm::json::Value(
+            llvm::json::Object{{"status", "unsupported"}, {"reason", reason}});
+      // Lowering is implementation evidence, not a measured latency. An
+      // unpriced candidate remains unknown to the cost-based selector.
+      return llvm::json::Value(llvm::json::Object{
+          {"status", "uncalibrated"},
+          {"best_plan", std::move(manifest)},
+          {"physical_execution", false},
+          {"reason", "placed AIR materialized; runtime cost is unpriced"}});
+    };
+#endif
     if (!configureAllHeterogeneous(options))
       return fatal(error);
     if (airDistributeInitialization || tm || tn || tk || !residency.empty() ||
@@ -1370,6 +1563,126 @@ int main(int argc, char **argv) {
       return fatal(error);
     if (!applyMappingOptions(*module))
       return fatal(error);
+#ifdef ORBIT_ENABLE_AIR
+    if ((lowerAIR || !lowerProgram.empty() || !checkAIE.empty()) &&
+        needsPlacedNPUImplementation(*module)) {
+      // This path reconstructs the exact source for final-AIE validation.
+      // An approximation flag cannot be ignored or applied only to emission.
+      if (airApproximateExp)
+        return fatal("placed NPU lowering requires exact math; "
+                     "--air-approximate-exp has no physical implementation");
+      llvm::json::Value config = llvm::json::Object{};
+      if (!targetConfig.empty()) {
+        auto value = readJSON(targetConfig);
+        if (!value)
+          return fatal(llvm::toString(value.takeError()));
+        config = std::move(*value);
+      }
+      if (!checkAIE.empty()) {
+        context.allowUnregisteredDialects();
+        auto bytes = llvm::MemoryBuffer::getFile(checkAIE);
+        if (!bytes)
+          return fatal(bytes.getError().message());
+        auto actual = parse((*bytes)->getBuffer());
+        if (!actual)
+          return fatal("invalid final AIE for placed source");
+        llvm::json::Value receipt = nullptr;
+        if (checkPlacedWave < -1)
+          return fatal("check-placed-wave must be a nonnegative wave index");
+        std::vector<mlir::OwningOpRef<mlir::ModuleOp>> expectedWaves;
+        llvm::json::Value expectedManifest = nullptr;
+        if (!lowerNPUPlacedProgramWaves(*module, config, expectedWaves,
+                                        expectedManifest, error))
+          return fatal(error);
+        if (expectedWaves.size() != 1 && checkPlacedWave == -1)
+          return fatal(
+              "multi-configuration source requires --check-placed-wave");
+        bool valid = checkNPUPlacedWaveAIE(
+            *module, config,
+            checkPlacedWave == -1 ? 0 : size_t(checkPlacedWave), *actual,
+            receipt, error);
+        if (auto *record = receipt.getAsObject()) {
+          (*record)["valid"] = valid;
+          (*record)["diagnostic"] = error;
+        }
+        if (!writeJSON(implementationOutput, receipt) ||
+            !writeJSON(implementationFactsOutput,
+                       extractGenericAIRImplementation(*actual)))
+          return fatal(error);
+        return valid ? 0 : fatal(error);
+      }
+      std::vector<mlir::OwningOpRef<mlir::ModuleOp>> configurations;
+      llvm::json::Value manifest = nullptr;
+      if (!lowerNPUPlacedProgramWaves(*module, config, configurations, manifest,
+                                      error))
+        return fatal(error);
+      if (wantsGraph) {
+        auto *record = manifest.getAsObject();
+        auto *view = record ? record->get("program_graph") : nullptr;
+        auto dot =
+            record ? record->getString("program_graph_dot") : std::nullopt;
+        if (!view || !dot || !emitGraphViews(*view, *dot))
+          return fatal(
+              error.empty()
+                  ? "placed implementation lacks its checked public graph"
+                  : error);
+      }
+      if (!programTimingOutput.empty() || !nativeCostFeaturesOutput.empty())
+        return fatal("placed implementation requires its physical graph cost "
+                     "provider before timing/features publication");
+      if (!lowerProgram.empty()) {
+        if (lowerAIR || llvm::sys::fs::exists(lowerProgram))
+          return fatal("use a new --lower-program-to-air directory and one "
+                       "lowering mode");
+        if (auto ec = llvm::sys::fs::create_directories(lowerProgram))
+          return fatal(ec.message());
+        for (size_t index = 0; index < configurations.size(); ++index) {
+          std::error_code ec;
+          llvm::raw_fd_ostream stream(
+              lowerProgram + "/wave" + std::to_string(index) + ".air.mlir", ec);
+          if (ec)
+            return fatal(ec.message());
+          configurations[index]->print(
+              stream, mlir::OpPrintingFlags().printGenericOpForm());
+          stream << "\n";
+          stream.close();
+          if (stream.has_error()) {
+            error = stream.error().message();
+            stream.clear_error();
+            return fatal(error);
+          }
+        }
+        return writeJSON(lowerProgram + "/manifest.json", manifest) &&
+                       writeJSON(lowerProgram + "/target.json", config) &&
+                       (mappingOutput.empty() ||
+                        writeJSON(mappingOutput, manifest)) &&
+                       (implementationOutput.empty() ||
+                        writeJSON(implementationOutput, manifest))
+                   ? 0
+                   : fatal(error);
+      }
+      if (configurations.size() != 1)
+        return fatal("physical graph requires multiple configurations; use "
+                     "--lower-program-to-air");
+      if (airOutput.empty())
+        return fatal("--air-output required");
+      std::error_code ec;
+      llvm::raw_fd_ostream output(airOutput, ec);
+      if (ec)
+        return fatal(ec.message());
+      configurations.front()->print(
+          output, mlir::OpPrintingFlags().printGenericOpForm());
+      output << "\n";
+      return (mappingOutput.empty() || writeJSON(mappingOutput, manifest)) &&
+                     (implementationOutput.empty() ||
+                      writeJSON(implementationOutput, manifest))
+                 ? 0
+                 : fatal(error);
+    }
+#endif
+    if (checkPlacedWave != -1)
+      return fatal(
+          "check-placed-wave requires source-owned placement or replicas");
     if (!mlirFile.empty()) {
       std::error_code ec;
       llvm::raw_fd_ostream output(mlirFile, ec);
@@ -1397,6 +1710,9 @@ int main(int argc, char **argv) {
       const auto *configuration = config.getAsObject();
       const auto *graphConfiguration =
           configuration ? configuration->getObject("program_graph") : nullptr;
+      if (!dataReuseSearchOutput.empty() &&
+          (!graphConfiguration || graphConfiguration->getString("adapter") != "whole-task"))
+        return fatal("data reuse search requires the whole-task adapter; native device graphs use backend residency search");
       if (graphConfiguration &&
           graphConfiguration->getString("adapter") == "whole-task") {
         if (!nativeCostFeaturesOutput.empty())
@@ -1417,8 +1733,29 @@ int main(int argc, char **argv) {
         ProgramGraph graph;
         if (!parseWholeTaskProgramGraphConfig(config, target, choice, error) ||
             !planProgramDataOrganization(analysis, target, choice, graph,
-                                         error) ||
-            !emitGraph(graph) ||
+                                         error))
+          return fatal(error);
+        if (!dataReuseSearchOutput.empty()) {
+          ProgramRegionSearchOptions regionOptions;
+          if (const auto *options = graphConfiguration->get("reuse_search_options"))
+            if (!parseProgramRegionSearchOptions(*options, regionOptions, error))
+              return fatal(error);
+          auto result = searchProgramDataReuse(graph, target, choice, {}, regionOptions);
+          llvm::json::Object report{
+              {"search", std::move(result.search.report)},
+              {"has_best", result.search.hasBest},
+              {"baseline_transfer_bytes", graph.transferBytes},
+              {"baseline_cost_ms", graph.estimatedMakespanMs ? llvm::json::Value(*graph.estimatedMakespanMs) : llvm::json::Value(nullptr)},
+              {"selected_retention_choices", serializeProgramDataRetention(result.graph.retentionChoices)},
+              {"selected_transfer_bytes", result.search.hasBest ? llvm::json::Value(result.graph.transferBytes) : llvm::json::Value(nullptr)},
+              {"selected_cost_ms", result.graph.estimatedMakespanMs ? llvm::json::Value(*result.graph.estimatedMakespanMs) : llvm::json::Value(nullptr)}};
+          if (!writeJSON(dataReuseSearchOutput, std::move(report)))
+            return fatal(error);
+          if (!result.search.hasBest)
+            return fatal("data reuse search produced no checked graph; see search report");
+          graph = std::move(result.graph);
+        }
+        if (!emitGraph(graph) ||
             !writeJSON(mappingOutput, serializeProgramGraph(graph)))
           return fatal(error);
         return 0;
@@ -1671,52 +2008,6 @@ int main(int argc, char **argv) {
     }
     return 0;
   }
-  if (staticMap || !checkMapping.empty()) {
-    auto module = parse(text);
-    if (!module || mlir::failed(mlir::verify(*module)))
-      return fatal("static planning requires valid Taskflow MLIR");
-    StaticAnalysis analysis;
-    StaticConfig config;
-    if (!analyzeStaticProgram(*module, analysis, error))
-      return fatal(error);
-    auto cfg = readJSON(targetConfig);
-    if (!cfg)
-      return fatal(llvm::toString(cfg.takeError()));
-    if (auto object = cfg->getAsObject())
-      if (auto path = object->getString("mapping_config")) {
-        auto nested = readJSON(path->str());
-        if (!nested)
-          return fatal(llvm::toString(nested.takeError()));
-        cfg = std::move(nested);
-      }
-    if (!parseStaticConfig(*cfg, config, error))
-      return fatal(error);
-    if (!analysisOutput.empty() &&
-        !writeJSON(analysisOutput, serializeStaticAnalysis(analysis)))
-      return fatal(error);
-    if (!checkMapping.empty()) {
-      auto value = readJSON(checkMapping);
-      StaticPlan plan;
-      if (!value)
-        return fatal(llvm::toString(value.takeError()));
-      if (!parseStaticPlan(*value, plan, error))
-        return fatal(error);
-      std::vector<std::string> errors;
-      bool passed = checkStaticPlan(analysis, config, plan, errors);
-      llvm::json::Array messages;
-      for (auto &s : errors)
-        messages.push_back(s);
-      if (!writeJSON(mappingOutput,
-                     llvm::json::Object{{"passed", passed},
-                                        {"errors", std::move(messages)}}))
-        return fatal(error);
-      return passed ? 0 : 1;
-    }
-    auto result = mapStaticProgram(analysis, config);
-    if (!writeJSON(mappingOutput, serializeStaticResult(result)))
-      return fatal(error);
-    return result.status == "passed" ? 0 : 1;
-  }
   if (text.ltrim().starts_with("{")) {
     auto json = llvm::json::parse(text);
     if (!json)
@@ -1727,37 +2018,29 @@ int main(int argc, char **argv) {
     auto module = parse(text);
     if (!module || mlir::failed(mlir::verify(*module)))
       return fatal("MLIR verification failed");
-    if (search && backend == "static" &&
-        (evaluator.empty() || evaluator == "native")) {
-      StaticAnalysis analysis;
-      if (!analyzeStaticProgram(*module, analysis, error))
-        return fatal(error);
-      p = std::move(analysis.program);
-    } else {
-      auto witness =
-          module->getOperation()->getAttrOfType<mlir::StringAttr>("orbit.plan");
-      if (!witness) {
-        if (verifyOnly)
-          return 0;
-        return fatal("unsupported MLIR: missing orbit.plan structured witness");
-      }
-      auto json = llvm::json::parse(witness.getValue());
-      if (!json)
-        return fatal(llvm::toString(json.takeError()));
-      if (!parsePlan(*json, p, error))
-        return fatal(error);
-      auto expected = parse(emitTaskflow(p));
-      if (!expected)
-        return fatal("internal witness materialization failure");
-      module->getOperation()->removeAttr("orbit.plan");
-      if (!mlir::OperationEquivalence::isEquivalentTo(
-              module->getOperation(), expected->getOperation(),
-              mlir::OperationEquivalence::Flags::IgnoreLocations))
-        return fatal("Taskflow body, slices, storage or dependencies disagree "
-                     "with the exchange witness");
+    auto witness =
+        module->getOperation()->getAttrOfType<mlir::StringAttr>("orbit.plan");
+    if (!witness) {
       if (verifyOnly)
         return 0;
+      return fatal("unsupported MLIR: missing orbit.plan structured witness");
     }
+    auto json = llvm::json::parse(witness.getValue());
+    if (!json)
+      return fatal(llvm::toString(json.takeError()));
+    if (!parsePlan(*json, p, error))
+      return fatal(error);
+    auto expected = parse(emitTaskflow(p));
+    if (!expected)
+      return fatal("internal witness materialization failure");
+    module->getOperation()->removeAttr("orbit.plan");
+    if (!mlir::OperationEquivalence::isEquivalentTo(
+            module->getOperation(), expected->getOperation(),
+            mlir::OperationEquivalence::Flags::IgnoreLocations))
+      return fatal("Taskflow body, slices, storage or dependencies disagree "
+                   "with the exchange witness");
+    if (verifyOnly)
+      return 0;
   }
   if (search) {
     SearchOptions options{backend,      evaluator,        searchOutput,
