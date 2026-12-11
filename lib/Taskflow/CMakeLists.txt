@@ -26,7 +26,9 @@ endif()
 
 # Typed dense layouts and bounded local data-choice search do not require MLIR
 # or a commercial/optional solver. Backend registration remains independent.
-add_library(ORBITPhysicalData STATIC LinearLayout.cpp PhysicalLayout.cpp DataLayoutSearch.cpp AccessPatternLayout.cpp)
+find_package(Threads REQUIRED)
+add_library(ORBITPhysicalData STATIC LinearLayout.cpp PhysicalLayout.cpp DataLayoutSearch.cpp AccessPatternLayout.cpp LayoutEngine.cpp LayoutEngineCAPI.cpp)
 target_include_directories(ORBITPhysicalData PUBLIC ${PROJECT_SOURCE_DIR}/include)
-set_source_files_properties(PhysicalLayout.cpp PROPERTIES COMPILE_OPTIONS "-fexceptions")
+target_link_libraries(ORBITPhysicalData PUBLIC Threads::Threads)
+set_source_files_properties(PhysicalLayout.cpp LayoutEngine.cpp LayoutEngineCAPI.cpp PROPERTIES COMPILE_OPTIONS "-fexceptions")
 target_link_libraries(MLIRTaskflowStructured PUBLIC ORBITPhysicalData)
