@@ -14,15 +14,19 @@ struct ParsedAieTask {
   std::string candidateId;
   std::string domain;
   bool isGemm = false;
+  int pmGroups = 1;
   int kStages = 1;
   int nLanes = 1;
+  int fanout = 1;
   int cores = 0;
+  int inPlios128 = 0;
   int plios = 0;
   double computeMs = 0.0;
   double startMs = 0.0;
   double endMs = 0.0;
   int colStart = 0;
   int rowStart = 0;
+  bool stackVert = true;
 };
 
 bool writeFileText(const std::string &path, const std::string &content,
@@ -78,20 +82,37 @@ ParsedAieTask parseTaskInfo(const HeterogeneousDomainMappingChoice &choice,
   if (auto it = t.staticResourceDemands.find("aie_ml_cores");
       it != t.staticResourceDemands.end())
     info.cores = int(it->second);
+  if (auto it = t.staticResourceDemands.find("aie_in_plio_128b");
+      it != t.staticResourceDemands.end())
+    info.inPlios128 = int(it->second);
   if (auto it = t.staticResourceDemands.find("aie_plio_ports");
       it != t.staticResourceDemands.end())
     info.plios = int(it->second);
 
-  // Match "_aie_<K>x<N>_<C>c" for 2D cascade GEMM tasks.
+  // Match 4D searched candidate "_aie_pm<PM>_<K>x<N>_f<F>_<C>c" or legacy "_aie_<K>x<N>_<C>c".
+  static const std::regex kGemm4DRe(R"(_aie_pm(\d+)_(\d+)x(\d+)_f(\d+)_(\d+)c)");
   static const std::regex kGemmRe(R"(_aie_(\d+)x(\d+)_(\d+)c)");
   static const std::regex kVecRe(R"(_aie_(\d+)c)");
   std::smatch m;
-  if (std::regex_search(info.candidateId, m, kGemmRe)) {
+  if (std::regex_search(info.candidateId, m, kGemm4DRe)) {
+    info.isGemm = true;
+    info.pmGroups = std::stoi(m[1].str());
+    info.kStages = std::stoi(m[2].str());
+    info.nLanes = std::stoi(m[3].str());
+    info.fanout = std::stoi(m[4].str());
+    if (info.cores == 0)
+      info.cores = std::stoi(m[5].str());
+    if (info.inPlios128 == 0)
+      info.inPlios128 = info.pmGroups * info.kStages +
+                        (info.kStages * info.nLanes) / std::max(1, info.fanout);
+  } else if (std::regex_search(info.candidateId, m, kGemmRe)) {
     info.isGemm = true;
     info.kStages = std::stoi(m[1].str());
     info.nLanes = std::stoi(m[2].str());
     if (info.cores == 0)
       info.cores = std::stoi(m[3].str());
+    if (info.inPlios128 == 0)
+      info.inPlios128 = info.kStages + info.kStages * info.nLanes;
   } else if (std::regex_search(info.candidateId, m, kVecRe)) {
     info.isGemm = false;
     info.cores = std::stoi(m[1].str());
@@ -105,6 +126,7 @@ ParsedAieTask parseTaskInfo(const HeterogeneousDomainMappingChoice &choice,
       info.cores = 32;
     info.kStages = 4;
     info.nLanes = std::max(1, info.cores / 4);
+    info.inPlios128 = info.kStages + info.kStages * info.nLanes;
   }
   return info;
 }
@@ -163,12 +185,14 @@ bool orbit::taskflow::emitVEK280Project(
   };
   int maxUsedCol = 0;
   int totalAieCores = 0;
+  int totalInPlios128 = 0;
   int totalPlioPorts = 0;
   for (size_t i = 0; i < result.bestChoice.tasks.size(); ++i) {
     auto info = parseTaskInfo(result.bestChoice, result, i);
     if (info.domain == "aie.array") {
-      int wCols = std::max(1, info.nLanes);
-      int hRows = std::max(1, std::min(8, info.kStages));
+      info.stackVert = (info.pmGroups * info.kStages <= 8);
+      int wCols = std::max(1, info.stackVert ? info.nLanes : (info.pmGroups * info.nLanes));
+      int hRows = std::max(1, std::min(8, info.stackVert ? (info.pmGroups * info.kStages) : info.kStages));
       if (!placeRect(wCols, hRows, info.colStart, info.rowStart)) {
         error = "VEK280 codegen: 2D floorplanner could not pack task '" +
                 info.taskId + "' (" + std::to_string(wCols) + "x" +
@@ -177,6 +201,7 @@ bool orbit::taskflow::emitVEK280Project(
       }
       maxUsedCol = std::max(maxUsedCol, info.colStart + wCols - 1);
       totalAieCores += info.cores;
+      totalInPlios128 += info.inPlios128;
       totalPlioPorts += info.plios;
     }
     tasks.push_back(std::move(info));
@@ -200,16 +225,21 @@ bool orbit::taskflow::emitVEK280Project(
         continue;
       std::string id = sanitizeIdent(t.taskId);
       if (t.isGemm) {
-        ss << "  // GEMM stage '" << t.taskId << "': " << t.kStages << "x"
-           << t.nLanes << " = " << t.cores << " AIE-ML cores (cols "
-           << t.colStart << ".." << (t.colStart + t.nLanes - 1) << ")\n";
-        ss << "  adf::input_plio  " << id << "_in_a[" << t.kStages << "];\n";
-        ss << "  adf::input_plio  " << id << "_in_cfg[" << t.kStages << "];\n";
+        int wgtLanes = std::max(1, t.nLanes / std::max(1, t.fanout));
+        ss << "  // GEMM stage '" << t.taskId << "': pm=" << t.pmGroups
+           << " x " << t.kStages << "x" << t.nLanes << " (fanout=" << t.fanout
+           << ") = " << t.cores << " AIE-ML cores, " << t.inPlios128
+           << " in-PLIOs (colStart=" << t.colStart << ")\n";
+        ss << "  adf::input_plio  " << id << "_in_a[" << t.pmGroups << "]["
+           << t.kStages << "];\n";
+        ss << "  adf::input_plio  " << id << "_in_cfg[" << t.pmGroups << "]["
+           << t.kStages << "];\n";
         ss << "  adf::input_plio  " << id << "_in_b[" << t.kStages << "]["
+           << wgtLanes << "]; // broadcast across " << t.pmGroups << " M-groups!\n";
+        ss << "  adf::output_plio " << id << "_out_c[" << t.pmGroups << "]["
            << t.nLanes << "];\n";
-        ss << "  adf::output_plio " << id << "_out_c[" << t.nLanes << "];\n";
-        ss << "  adf::kernel      " << id << "_k[" << t.kStages << "]["
-           << t.nLanes << "];\n\n";
+        ss << "  adf::kernel      " << id << "_k[" << t.pmGroups << "]["
+           << t.kStages << "][" << t.nLanes << "];\n\n";
       } else {
         ss << "  // Vector stage '" << t.taskId << "': " << t.cores
            << " AIE-ML cores (MemTile-connected, 0 PLIO)\n";
@@ -223,54 +253,70 @@ bool orbit::taskflow::emitVEK280Project(
         continue;
       std::string id = sanitizeIdent(t.taskId);
       if (t.isGemm) {
-        ss << "    // --- Wire GEMM stage: " << t.taskId << " (" << t.kStages
-           << "x" << t.nLanes << ") ---\n";
+        int wgtLanes = std::max(1, t.nLanes / std::max(1, t.fanout));
+        ss << "    // --- Wire GEMM stage: " << t.taskId << " (pm="
+           << t.pmGroups << ", " << t.kStages << "x" << t.nLanes
+           << ", fanout=" << t.fanout << ") ---\n";
         ss << "    for (int s = 0; s < " << t.kStages << "; ++s) {\n";
-        ss << "      " << id << "_in_a[s] = adf::input_plio::create(\"" << id
-           << "_plio_a\" + std::to_string(s), adf::plio_128_bits);\n";
-        ss << "      " << id << "_in_cfg[s] = adf::input_plio::create(\"" << id
-           << "_plio_cfg\" + std::to_string(s), adf::plio_32_bits);\n";
-        ss << "    }\n";
-        ss << "    for (int n = 0; n < " << t.nLanes << "; ++n) {\n";
-        ss << "      " << id << "_out_c[n] = adf::output_plio::create(\"" << id
-           << "_plio_c\" + std::to_string(n), adf::plio_128_bits);\n";
-        ss << "      for (int s = 0; s < " << t.kStages << "; ++s) {\n";
-        ss << "        " << id << "_in_b[s][n] = adf::input_plio::create(\""
-           << id << "_plio_b_k\" + std::to_string(s) + \"_n\" + std::to_string(n), "
+        ss << "      for (int wn = 0; wn < " << wgtLanes << "; ++wn)\n";
+        ss << "        " << id << "_in_b[s][wn] = adf::input_plio::create(\""
+           << id << "_plio_b_k\" + std::to_string(s) + \"_n\" + std::to_string(wn), "
            << "adf::plio_128_bits);\n";
+        ss << "    }\n";
+        ss << "    for (int mg = 0; mg < " << t.pmGroups << "; ++mg) {\n";
+        ss << "      for (int s = 0; s < " << t.kStages << "; ++s) {\n";
+        ss << "        " << id << "_in_a[mg][s] = adf::input_plio::create(\""
+           << id << "_plio_a_m\" + std::to_string(mg) + \"_k\" + std::to_string(s), "
+           << "adf::plio_128_bits);\n";
+        ss << "        " << id << "_in_cfg[mg][s] = adf::input_plio::create(\""
+           << id << "_plio_cfg_m\" + std::to_string(mg) + \"_k\" + std::to_string(s), "
+           << "adf::plio_32_bits);\n";
+        ss << "      }\n";
+        ss << "      for (int n = 0; n < " << t.nLanes << "; ++n) {\n";
+        ss << "        " << id << "_out_c[mg][n] = adf::output_plio::create(\""
+           << id << "_plio_c_m\" + std::to_string(mg) + \"_n\" + std::to_string(n), "
+           << "adf::plio_128_bits);\n";
+        ss << "        for (int s = 0; s < " << t.kStages << "; ++s) {\n";
         if (t.kStages == 1) {
-          ss << "        " << id
-             << "_k[s][n] = adf::kernel::create(aie_bf16_gemm_ksolo);\n";
+          ss << "          " << id
+             << "_k[mg][s][n] = adf::kernel::create(aie_bf16_gemm_ksolo);\n";
         } else {
-          ss << "        if (s == 0) " << id
-             << "_k[s][n] = adf::kernel::create(aie_bf16_gemm_kfirst);\n";
-          ss << "        else if (s < " << (t.kStages - 1) << ") " << id
-             << "_k[s][n] = adf::kernel::create(aie_bf16_gemm_kmid);\n";
-          ss << "        else " << id
-             << "_k[s][n] = adf::kernel::create(aie_bf16_gemm_klast);\n";
+          ss << "          if (s == 0) " << id
+             << "_k[mg][s][n] = adf::kernel::create(aie_bf16_gemm_kfirst);\n";
+          ss << "          else if (s < " << (t.kStages - 1) << ") " << id
+             << "_k[mg][s][n] = adf::kernel::create(aie_bf16_gemm_kmid);\n";
+          ss << "          else " << id
+             << "_k[mg][s][n] = adf::kernel::create(aie_bf16_gemm_klast);\n";
         }
-        ss << "        adf::source(" << id
-           << "_k[s][n]) = \"aie_bf16_gemm_v3.cc\";\n";
-        ss << "        adf::runtime<ratio>(" << id << "_k[s][n]) = 0.9;\n";
-        ss << "        adf::location<adf::kernel>(" << id
-           << "_k[s][n]) = adf::tile(" << t.colStart << " + n, " << t.rowStart
-           << " + s);\n";
-        ss << "        adf::connect(" << id << "_in_a[s].out[0], " << id
-           << "_k[s][n].in[0]);\n";
-        ss << "        adf::connect(" << id << "_in_b[s][n].out[0], " << id
-           << "_k[s][n].in[1]);\n";
-        ss << "        adf::connect<adf::stream>(" << id
-           << "_in_cfg[s].out[0], " << id << "_k[s][n].in[2]);\n";
+        ss << "          adf::source(" << id
+           << "_k[mg][s][n]) = \"aie_bf16_gemm_v3.cc\";\n";
+        ss << "          adf::runtime<ratio>(" << id << "_k[mg][s][n]) = 0.9;\n";
+        if (t.stackVert) {
+          ss << "          adf::location<adf::kernel>(" << id
+             << "_k[mg][s][n]) = adf::tile(" << t.colStart << " + n, "
+             << t.rowStart << " + mg * " << t.kStages << " + s);\n";
+        } else {
+          ss << "          adf::location<adf::kernel>(" << id
+             << "_k[mg][s][n]) = adf::tile(" << t.colStart << " + mg * "
+             << t.nLanes << " + n, " << t.rowStart << " + s);\n";
+        }
+        ss << "          adf::connect(" << id << "_in_a[mg][s].out[0], " << id
+           << "_k[mg][s][n].in[0]);\n";
+        ss << "          adf::connect(" << id << "_in_b[s][n / "
+           << std::max(1, t.fanout) << "].out[0], " << id
+           << "_k[mg][s][n].in[1]);\n";
+        ss << "          adf::connect<adf::stream>(" << id
+           << "_in_cfg[mg][s].out[0], " << id << "_k[mg][s][n].in[2]);\n";
         if (t.kStages == 1) {
-          ss << "        adf::connect(" << id << "_k[s][n].out[0], " << id
-             << "_out_c[n].in[0]);\n";
+          ss << "          adf::connect(" << id << "_k[mg][s][n].out[0], "
+             << id << "_out_c[mg][n].in[0]);\n";
         } else {
-          ss << "        if (s > 0) adf::connect<adf::cascade>(" << id
-             << "_k[s - 1][n].out[0], " << id << "_k[s][n].in[3]);\n";
-          ss << "        if (s == " << (t.kStages - 1) << ") adf::connect("
-             << id << "_k[s][n].out[0], " << id << "_out_c[n].in[0]);\n";
+          ss << "          if (s > 0) adf::connect<adf::cascade>(" << id
+             << "_k[mg][s - 1][n].out[0], " << id << "_k[mg][s][n].in[3]);\n";
+          ss << "          if (s == " << (t.kStages - 1) << ") adf::connect("
+             << id << "_k[mg][s][n].out[0], " << id << "_out_c[mg][n].in[0]);\n";
         }
-        ss << "      }\n    }\n\n";
+        ss << "        }\n      }\n    }\n\n";
       } else {
         std::string fn = vectorKernelFn(t.taskId);
         ss << "    // --- Wire Vector stage: " << t.taskId << " (" << t.cores
@@ -306,7 +352,7 @@ bool orbit::taskflow::emitVEK280Project(
         continue;
       std::string id = sanitizeIdent(t.taskId);
       ss << "nk=orbit_pl_act_engine_v3:1:act_" << id << "\n";
-      ss << "nk=orbit_pl_wgt_q4_512:1:wgt_" << id << "\n";
+      ss << "nk=orbit_pl_wgt_q4_512_burst:1:wgt_" << id << "\n";
       ss << "nk=orbit_pl_out_unpacker_v3:1:out_" << id << "\n";
       ss << "sp=act_" << id << ".ddr_a:LPDDR\n";
       for (int p = 0; p < 4; ++p)
@@ -314,19 +360,24 @@ bool orbit::taskflow::emitVEK280Project(
       ss << "sp=out_" << id << ".ddr_c:LPDDR\n";
       ss << "sp=out_" << id << ".telemetry_out:LPDDR\n\n";
 
-      for (int s = 0; s < t.kStages; ++s) {
-        ss << "sc=act_" << id << ".m_axis_a" << s << ":ai_engine_0." << id
-           << "_plio_a" << s << "\n";
-        ss << "sc=act_" << id << ".m_axis_cfg" << s << ":ai_engine_0." << id
-           << "_plio_cfg" << s << "\n";
-      }
-      for (int n = 0; n < t.nLanes; ++n) {
+      int wgtLanes = std::max(1, t.nLanes / std::max(1, t.fanout));
+      for (int mg = 0; mg < t.pmGroups; ++mg) {
         for (int s = 0; s < t.kStages; ++s) {
-          ss << "sc=wgt_" << id << ".m_b_k" << s << "_n" << n
-             << ":ai_engine_0." << id << "_plio_b_k" << s << "_n" << n << "\n";
+          ss << "sc=act_" << id << ".m_axis_a_m" << mg << "_k" << s
+             << ":ai_engine_0." << id << "_plio_a_m" << mg << "_k" << s << "\n";
+          ss << "sc=act_" << id << ".m_axis_cfg_m" << mg << "_k" << s
+             << ":ai_engine_0." << id << "_plio_cfg_m" << mg << "_k" << s << "\n";
         }
-        ss << "sc=ai_engine_0." << id << "_plio_c" << n << ":out_" << id
-           << ".s_axis_c" << n << "\n";
+        for (int n = 0; n < t.nLanes; ++n) {
+          ss << "sc=ai_engine_0." << id << "_plio_c_m" << mg << "_n" << n
+             << ":out_" << id << ".s_axis_c_m" << mg << "_n" << n << "\n";
+        }
+      }
+      for (int wn = 0; wn < wgtLanes; ++wn) {
+        for (int s = 0; s < t.kStages; ++s) {
+          ss << "sc=wgt_" << id << ".m_b_k" << s << "_n" << wn
+             << ":ai_engine_0." << id << "_plio_b_k" << s << "_n" << wn << "\n";
+        }
       }
       ss << "\n";
     }
@@ -356,9 +407,12 @@ bool orbit::taskflow::emitVEK280Project(
        << "  const char *task_id;\n"
        << "  const char *candidate_id;\n"
        << "  ExecDomain domain;\n"
+       << "  int pm_groups;\n"
        << "  int k_stages;\n"
        << "  int n_lanes;\n"
+       << "  int fanout;\n"
        << "  int aie_cores;\n"
+       << "  int in_plios_128b;\n"
        << "  int plio_ports;\n"
        << "  double est_start_ms;\n"
        << "  double est_end_ms;\n"
@@ -366,6 +420,7 @@ bool orbit::taskflow::emitVEK280Project(
        << "inline constexpr int kSubmissionsPerLayer = "
        << result.bestEvaluation.submissionCount << ";\n"
        << "inline constexpr int kTotalAieCores = " << totalAieCores << ";\n"
+       << "inline constexpr int kTotalInPlios128 = " << totalInPlios128 << ";\n"
        << "inline constexpr int kTotalPlioPorts = " << totalPlioPorts << ";\n"
        << "inline constexpr bool kChainStreamingRegions = "
        << (result.bestChoice.chainStreamingRegions ? "true" : "false")
@@ -380,8 +435,10 @@ bool orbit::taskflow::emitVEK280Project(
       else if (t.domain == "aie.array")
         domEnum = "ExecDomain::AIE_ARRAY";
       ss << "    {\"" << t.taskId << "\", \"" << t.candidateId << "\", "
-         << domEnum << ", " << t.kStages << ", " << t.nLanes << ", " << t.cores
-         << ", " << t.plios << ", " << t.startMs << ", " << t.endMs << "},\n";
+         << domEnum << ", " << t.pmGroups << ", " << t.kStages << ", "
+         << t.nLanes << ", " << t.fanout << ", " << t.cores << ", "
+         << t.inPlios128 << ", " << t.plios << ", " << t.startMs << ", "
+         << t.endMs << "},\n";
     }
     ss << "};\n"
        << "inline constexpr int kLayerTaskCount = " << tasks.size() << ";\n\n"

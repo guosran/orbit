@@ -18,6 +18,7 @@
     { "id": "pl_fabric_ip", "kind": "compute", "device": "pl.fabric", "capacity": 16, "domain": "pl.fabric", "allocation_mode": "temporal" },
     { "id": "noc_dma", "kind": "transfer", "device": "versal.xcve2802", "capacity": 4, "domain": "versal.xcve2802", "allocation_mode": "temporal" },
     { "id": "aie_ml_cores", "kind": "shared", "device": "aie.array", "capacity": 304, "domain": "aie.array", "allocation_mode": "spatial_static" },
+    { "id": "aie_in_plio_128b", "kind": "shared", "device": "aie.array", "capacity": 56, "domain": "aie.array", "allocation_mode": "spatial_static" },
     { "id": "aie_plio_ports", "kind": "shared", "device": "aie.array", "capacity": 120, "domain": "aie.array", "allocation_mode": "spatial_static" },
     { "id": "pl_lut", "kind": "shared", "device": "pl.fabric", "capacity": 520704, "domain": "pl.fabric", "allocation_mode": "spatial_static" },
     { "id": "pl_bram", "kind": "shared", "device": "pl.fabric", "capacity": 600, "domain": "pl.fabric", "allocation_mode": "spatial_static" },

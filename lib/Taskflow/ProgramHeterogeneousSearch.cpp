@@ -930,6 +930,14 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
                               .value_or(double(K) * double(N) * 9.0 / 16.0);
         std::vector<int64_t> kcList = {1, 2, 4, 8};
         std::vector<int64_t> npList = {1, 2, 4, 6, 8, 12, 16};
+        std::vector<int64_t> pmList = {1, 2, 3, 4};
+        std::vector<int64_t> fanoutList = {1, 2};
+        double launchBaseMs =
+            aieAuto->getNumber("xrt_launch_ms").value_or(0.046);
+        int64_t maxInPlios =
+            aieAuto->getInteger("max_in_plio_128b").value_or(56);
+        int64_t maxCores =
+            aieAuto->getInteger("max_aie_cores").value_or(304);
         if (auto *arr = aieAuto->getArray("k_cascade_choices")) {
           kcList.clear();
           for (const auto &v : *arr)
@@ -942,41 +950,90 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
             if (auto x = v.getAsInteger(); x && *x > 0)
               npList.push_back(*x);
         }
-        int64_t mEff = ((M + baseM - 1) / baseM) * baseM;
-        for (int64_t kc : kcList) {
-          if (kc > maxRows)
+        if (auto *arr = aieAuto->getArray("m_broadcast_choices")) {
+          pmList.clear();
+          for (const auto &v : *arr)
+            if (auto x = v.getAsInteger(); x && *x > 0)
+              pmList.push_back(*x);
+        }
+        if (auto *arr = aieAuto->getArray("memtile_fanout_choices")) {
+          fanoutList.clear();
+          for (const auto &v : *arr)
+            if (auto x = v.getAsInteger(); x && *x > 0)
+              fanoutList.push_back(*x);
+        }
+        int64_t mTiles = (M + baseM - 1) / baseM;
+        for (int64_t pm : pmList) {
+          // Weight broadcast along M-rows is only useful when M has >= pm tiles.
+          if (pm > 1 && mTiles < pm)
             continue;
-          int64_t kSuper = kc * baseK;
-          int64_t kEff = ((K + kSuper - 1) / kSuper) * kSuper;
-          for (int64_t np : npList) {
-            if (np > maxCols)
+          int64_t mEff = ((mTiles + pm - 1) / pm) * pm * baseM;
+          for (int64_t kc : kcList) {
+            if (kc > maxRows)
               continue;
-            int64_t nBlock = np * baseN;
-            int64_t nEff = ((N + nBlock - 1) / nBlock) * nBlock;
-            int64_t cores = kc * np;
-            // PLIO accounting: kc*np weight streams + 2*kc (act+cfg) + np out.
-            int64_t plios = kc * np + 2 * kc + np;
-            double flops = 2.0 * double(mEff) * double(kEff) * double(nEff);
-            double tCompute = flops / (double(cores) * coreGflops * 1e6);
-            double tPlio = (double(kEff) * double(nEff) * 2.0) /
-                           (double(cores) * plioGBs * 1e6);
-            double tDdr = wgtBytes / (ddrGBs * 1e6);
-            // Cascade reduction & tile drain overhead (~0.002 ms per K-stage).
-            double tOverhead = 0.002 * double(kc);
-            double ms = std::max({tCompute, tPlio, tDdr}) + tOverhead;
+            int64_t kSuper = kc * baseK;
+            int64_t kEff = ((K + kSuper - 1) / kSuper) * kSuper;
+            for (int64_t np : npList) {
+              // 2D floorplan check on VEK280 38x8 array:
+              // stack pm groups vertically if pm*kc <= maxRows, else horizontally.
+              bool stackVert = (pm * kc <= maxRows);
+              int64_t usedCols = stackVert ? np : (pm * np);
+              if (usedCols > maxCols)
+                continue;
+              int64_t cores = pm * kc * np;
+              if (cores > maxCores)
+                continue;
+              int64_t nBlock = np * baseN;
+              int64_t nEff = ((N + nBlock - 1) / nBlock) * nBlock;
+              for (int64_t fanout : fanoutList) {
+                if (fanout > 1 && (np % fanout != 0))
+                  continue;
+                // Exact VEK280 physical 128-bit incoming PLIO accounting:
+                //   - Weight streams broadcast across all pm M-groups (0 extra PLIOs!)
+                //   - MemTile 1-to-F fanout divides weight PLIOs by fanout
+                //   - Activation streams: pm * kc (128-bit)
+                int64_t wgtPlios = (kc * np) / fanout;
+                int64_t actPlios = pm * kc;
+                int64_t inPlios = actPlios + wgtPlios;
+                if (inPlios > maxInPlios)
+                  continue;
+                int64_t outPlios = pm * np;
+                int64_t totalPlios = inPlios + outPlios;
 
-            HeterogeneousDomainTaskCandidate c;
-            c.candidateId = tid->str() + "_aie_" + std::to_string(kc) + "x" +
-                            std::to_string(np) + "_" + std::to_string(cores) +
-                            "c";
-            c.spec.id = tid->str();
-            c.spec.domain = dom;
-            c.spec.resource = res->str();
-            c.spec.memory = mem->str();
-            c.spec.computeMs = ms;
-            c.spec.staticResourceDemands = {{"aie_ml_cores", cores},
-                                            {"aie_plio_ports", plios}};
-            generated.push_back(std::move(c));
+                double flops = 2.0 * double(mEff) * double(kEff) * double(nEff);
+                double tCompute = flops / (double(cores) * coreGflops * 1e6);
+                // Weight PLIOs are broadcast to all pm M-groups simultaneously:
+                double tPlio = (double(kEff) * double(nEff) * 2.0) /
+                               (double(wgtPlios) * plioGBs * 1e6);
+                // Calibrated LPDDR4 bandwidth scales with weight ports up to DDR peak:
+                double portScale = std::min(1.0, double(wgtPlios) / 32.0);
+                double effDdrGBs = std::max(8.0, ddrGBs * (0.45 + 0.55 * portScale));
+                double tDdr = wgtBytes / (effDdrGBs * 1e6);
+                // Cascade drain + MemTile fanout + XRT PL launch overhead:
+                double tOverhead = 0.002 * double(kc) +
+                                   (fanout > 1 ? 0.004 * double(fanout) : 0.0);
+                int64_t numSubGrids = (wgtPlios > 32) ? 2 : 1;
+                double tLaunch = launchBaseMs * double(numSubGrids);
+                double ms = std::max({tCompute, tPlio, tDdr}) + tOverhead + tLaunch;
+
+                HeterogeneousDomainTaskCandidate c;
+                c.candidateId = tid->str() + "_aie_pm" + std::to_string(pm) +
+                                "_" + std::to_string(kc) + "x" +
+                                std::to_string(np) + "_f" +
+                                std::to_string(fanout) + "_" +
+                                std::to_string(cores) + "c";
+                c.spec.id = tid->str();
+                c.spec.domain = dom;
+                c.spec.resource = res->str();
+                c.spec.memory = mem->str();
+                c.spec.computeMs = ms;
+                c.spec.staticResourceDemands = {
+                    {"aie_ml_cores", cores},
+                    {"aie_in_plio_128b", inPlios},
+                    {"aie_plio_ports", totalPlios}};
+                generated.push_back(std::move(c));
+              }
+            }
           }
         }
       } else if (*kind == "vector") {
