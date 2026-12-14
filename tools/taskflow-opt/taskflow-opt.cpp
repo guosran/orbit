@@ -9,6 +9,7 @@
 #include "Taskflow/ProgramDataRetention.h"
 #include "Taskflow/ProgramHeterogeneousSearch.h"
 #include "Taskflow/VEK280Codegen.h"
+#include "Taskflow/NPU1Codegen.h"
 #include "Taskflow/ProgramInvocationEvaluation.h"
 #include "Taskflow/ProgramJointMILP.h"
 #include "Taskflow/ProgramJointSearch.h"
@@ -136,6 +137,13 @@ static cl::opt<std::string> emitVEK280Dir(
     "emit-vek280",
     cl::desc("Emit auto-generated VEK280 AIE graph, system.cfg, and host "
              "schedule from --heterogeneous-domain-search into this directory"));
+static cl::opt<std::string> emitAieNpu1Dir(
+    "emit-aie-npu1",
+    cl::desc("Run ORBIT NPU1 search on Amoeba Taskflow MLIR (from --convert-linalg-to-taskflow) "
+             "and emit standalone barrier-free aie.device(npu1) MLIR into this directory"));
+static cl::opt<std::string> npu1KernelObj(
+    "npu1-kernel-obj", cl::init("mm_bf16.o"),
+    cl::desc("Path to compiled AIE2 microkernel .o linked into --emit-aie-npu1 cores"));
 static cl::opt<bool> genericAnalyze("generic-analyze"),
     genericMap("generic-map"), lowerAIR("lower-to-air"),
     nativeInterface("native-interface"), airPassPipeline("air-pass-pipeline"),
@@ -333,6 +341,32 @@ int main(int argc, char **argv) {
         return fatal(error);
     }
     return searchRes.found ? 0 : 1;
+  }
+  if (!emitAieNpu1Dir.empty()) {
+    std::vector<taskflow::TaskflowMatmulOp> ops;
+    if (!taskflow::parseAmoebaTaskflowMatmuls(input, ops, error))
+      return fatal(error);
+    for (size_t i = 0; i < ops.size(); ++i) {
+      taskflow::NPU1SchedulePlan plan;
+      if (!taskflow::searchOptimalNPU1Schedule(ops[i], plan, error))
+        return fatal(error);
+      std::string outSubDir =
+          ops.size() == 1 ? emitAieNpu1Dir
+                          : (emitAieNpu1Dir + "/" + ops[i].taskName);
+      if (!taskflow::emitNPU1AieMlir(ops[i], plan, npu1KernelObj, outSubDir, error))
+        return fatal(error);
+      llvm::outs() << "[ORBIT-NPU1] " << ops[i].taskName << " ("
+                   << ops[i].M << "x" << ops[i].K << "x" << ops[i].N << " "
+                   << ops[i].inType << "->" << ops[i].outType << ") -> tile="
+                   << plan.m << "x" << plan.k << "x" << plan.n
+                   << " 5D=" << (plan.bPacked5D ? "on" : "off")
+                   << " ports=" << (plan.dualPortShim ? "2+2" : "1+1")
+                   << " barrier_free=" << (plan.barrierFreeStream ? "on" : "off")
+                   << " (eval=" << plan.candidatesEvaluated
+                   << ", rejSRAM=" << plan.candidatesRejectedSram
+                   << ", rejDMA=" << plan.candidatesRejectedDma << ")\n";
+    }
+    return 0;
   }
   std::string normalizedSourceText, specializedSourceText;
   if (!specializationWitness.empty() && specializeArguments.empty())
