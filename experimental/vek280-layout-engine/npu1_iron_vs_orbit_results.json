@@ -1,0 +1,466 @@
+{
+  "device": "RyzenAI-npu1 (4x4 AIE2, XRT 2.21.75)",
+  "results": [
+    {
+      "workload": "IRON-Canonical-512",
+      "shape": [
+        512,
+        512,
+        512
+      ],
+      "iron_default": {
+        "label": "iron_default",
+        "M": 512,
+        "K": 512,
+        "N": 512,
+        "tile": [
+          32,
+          32,
+          32
+        ],
+        "b_packed": false,
+        "status": "ok",
+        "compile_s": 1.01,
+        "med_ms": 0.7534,
+        "min_ms": 0.7434,
+        "tflops": 0.356,
+        "cos": 1.0,
+        "max_err": 1.192e-07
+      },
+      "iron_tile64": {
+        "label": "iron_tile64",
+        "M": 512,
+        "K": 512,
+        "N": 512,
+        "tile": [
+          64,
+          32,
+          64
+        ],
+        "b_packed": false,
+        "status": "ok",
+        "compile_s": 1.08,
+        "med_ms": 0.4784,
+        "min_ms": 0.4687,
+        "tflops": 0.561,
+        "cos": 1.0,
+        "max_err": 1.192e-07
+      },
+      "orbit_full": {
+        "label": "orbit_full",
+        "M": 512,
+        "K": 512,
+        "N": 512,
+        "tile": [
+          64,
+          32,
+          64
+        ],
+        "b_packed": true,
+        "status": "ok",
+        "compile_s": 1.08,
+        "med_ms": 0.4733,
+        "min_ms": 0.4643,
+        "tflops": 0.567,
+        "cos": 1.0,
+        "max_err": 1.192e-07
+      },
+      "speedup_vs_iron_default": 1.592,
+      "speedup_vs_tile_only": 1.011
+    },
+    {
+      "workload": "Qwen2.5-3B-kv_proj",
+      "shape": [
+        512,
+        2048,
+        256
+      ],
+      "iron_default": {
+        "label": "iron_default",
+        "M": 512,
+        "K": 2048,
+        "N": 256,
+        "tile": [
+          32,
+          32,
+          32
+        ],
+        "b_packed": false,
+        "status": "ok",
+        "compile_s": 2.35,
+        "med_ms": 1.2742,
+        "min_ms": 1.2658,
+        "tflops": 0.421,
+        "cos": 1.0,
+        "max_err": 5.364e-07
+      },
+      "iron_tile64": {
+        "label": "iron_tile64",
+        "M": 512,
+        "K": 2048,
+        "N": 256,
+        "tile": [
+          64,
+          32,
+          64
+        ],
+        "b_packed": false,
+        "status": "ok",
+        "compile_s": 1.38,
+        "med_ms": 0.7392,
+        "min_ms": 0.7299,
+        "tflops": 0.726,
+        "cos": 1.0,
+        "max_err": 5.364e-07
+      },
+      "orbit_full": {
+        "label": "orbit_full",
+        "M": 512,
+        "K": 2048,
+        "N": 256,
+        "tile": [
+          64,
+          32,
+          64
+        ],
+        "b_packed": true,
+        "status": "ok",
+        "compile_s": 1.39,
+        "med_ms": 0.7388,
+        "min_ms": 0.729,
+        "tflops": 0.727,
+        "cos": 1.0,
+        "max_err": 5.364e-07
+      },
+      "speedup_vs_iron_default": 1.725,
+      "speedup_vs_tile_only": 1.001
+    },
+    {
+      "workload": "BERT-Large-qkv_proj",
+      "shape": [
+        512,
+        1024,
+        1024
+      ],
+      "iron_default": {
+        "label": "iron_default",
+        "M": 512,
+        "K": 1024,
+        "N": 1024,
+        "tile": [
+          32,
+          32,
+          32
+        ],
+        "b_packed": false,
+        "status": "ok",
+        "compile_s": 1.01,
+        "med_ms": 2.3739,
+        "min_ms": 2.3671,
+        "tflops": 0.452,
+        "cos": 1.0,
+        "max_err": 2.98e-07
+      },
+      "iron_tile64": {
+        "label": "iron_tile64",
+        "M": 512,
+        "K": 1024,
+        "N": 1024,
+        "tile": [
+          64,
+          32,
+          64
+        ],
+        "b_packed": false,
+        "status": "ok",
+        "compile_s": 1.15,
+        "med_ms": 1.2612,
+        "min_ms": 1.2593,
+        "tflops": 0.851,
+        "cos": 1.0,
+        "max_err": 2.98e-07
+      },
+      "orbit_full": {
+        "label": "orbit_full",
+        "M": 512,
+        "K": 1024,
+        "N": 1024,
+        "tile": [
+          64,
+          32,
+          64
+        ],
+        "b_packed": true,
+        "status": "ok",
+        "compile_s": 1.14,
+        "med_ms": 1.2608,
+        "min_ms": 1.2521,
+        "tflops": 0.852,
+        "cos": 1.0,
+        "max_err": 2.98e-07
+      },
+      "speedup_vs_iron_default": 1.883,
+      "speedup_vs_tile_only": 1.0
+    },
+    {
+      "workload": "Qwen2.5-3B-qo_proj",
+      "shape": [
+        512,
+        2048,
+        2048
+      ],
+      "iron_default": {
+        "label": "iron_default",
+        "M": 512,
+        "K": 2048,
+        "N": 2048,
+        "tile": [
+          32,
+          32,
+          32
+        ],
+        "b_packed": false,
+        "status": "ok",
+        "compile_s": 1.34,
+        "med_ms": 12.4168,
+        "min_ms": 12.1915,
+        "tflops": 0.346,
+        "cos": 1.0,
+        "max_err": 6.258e-07
+      },
+      "iron_tile64": {
+        "label": "iron_tile64",
+        "M": 512,
+        "K": 2048,
+        "N": 2048,
+        "tile": [
+          64,
+          32,
+          64
+        ],
+        "b_packed": false,
+        "status": "ok",
+        "compile_s": 1.08,
+        "med_ms": 5.3652,
+        "min_ms": 5.2069,
+        "tflops": 0.801,
+        "cos": 1.0,
+        "max_err": 6.258e-07
+      },
+      "orbit_full": {
+        "label": "orbit_full",
+        "M": 512,
+        "K": 2048,
+        "N": 2048,
+        "tile": [
+          64,
+          32,
+          64
+        ],
+        "b_packed": true,
+        "status": "ok",
+        "compile_s": 1.0,
+        "med_ms": 4.9344,
+        "min_ms": 4.3615,
+        "tflops": 0.87,
+        "cos": 1.0,
+        "max_err": 6.258e-07
+      },
+      "speedup_vs_iron_default": 2.516,
+      "speedup_vs_tile_only": 1.087
+    },
+    {
+      "workload": "BERT-Large-ffn_up",
+      "shape": [
+        512,
+        1024,
+        4096
+      ],
+      "iron_default": {
+        "label": "iron_default",
+        "M": 512,
+        "K": 1024,
+        "N": 4096,
+        "tile": [
+          32,
+          32,
+          32
+        ],
+        "b_packed": false,
+        "status": "ok",
+        "compile_s": 1.05,
+        "med_ms": 13.0645,
+        "min_ms": 12.8077,
+        "tflops": 0.329,
+        "cos": 1.0,
+        "max_err": 2.98e-07
+      },
+      "iron_tile64": {
+        "label": "iron_tile64",
+        "M": 512,
+        "K": 1024,
+        "N": 4096,
+        "tile": [
+          64,
+          32,
+          64
+        ],
+        "b_packed": false,
+        "status": "ok",
+        "compile_s": 1.08,
+        "med_ms": 5.9833,
+        "min_ms": 5.5419,
+        "tflops": 0.718,
+        "cos": 1.0,
+        "max_err": 2.98e-07
+      },
+      "orbit_full": {
+        "label": "orbit_full",
+        "M": 512,
+        "K": 1024,
+        "N": 4096,
+        "tile": [
+          64,
+          32,
+          64
+        ],
+        "b_packed": true,
+        "status": "ok",
+        "compile_s": 1.0,
+        "med_ms": 4.8106,
+        "min_ms": 4.3895,
+        "tflops": 0.893,
+        "cos": 1.0,
+        "max_err": 2.98e-07
+      },
+      "speedup_vs_iron_default": 2.716,
+      "speedup_vs_tile_only": 1.244
+    },
+    {
+      "workload": "BERT-Large-ffn_down",
+      "shape": [
+        512,
+        4096,
+        1024
+      ],
+      "iron_default": {
+        "label": "iron_default",
+        "M": 512,
+        "K": 4096,
+        "N": 1024,
+        "tile": [
+          32,
+          32,
+          32
+        ],
+        "b_packed": false,
+        "status": "compile_rejected",
+        "compile_s": 0.65,
+        "error": "aie._mlir_libs._site_initialize.<locals>.MLIRError: Failure while executing pass pipeline:"
+      },
+      "iron_tile64": {
+        "label": "iron_tile64",
+        "M": 512,
+        "K": 4096,
+        "N": 1024,
+        "tile": [
+          64,
+          32,
+          64
+        ],
+        "b_packed": false,
+        "status": "compile_rejected",
+        "compile_s": 0.64,
+        "error": "aie._mlir_libs._site_initialize.<locals>.MLIRError: Failure while executing pass pipeline:"
+      },
+      "orbit_full": {
+        "label": "orbit_full",
+        "M": 512,
+        "K": 4096,
+        "N": 1024,
+        "tile": [
+          64,
+          32,
+          64
+        ],
+        "b_packed": true,
+        "status": "ok",
+        "compile_s": 1.26,
+        "med_ms": 4.9006,
+        "min_ms": 4.3374,
+        "tflops": 0.876,
+        "cos": 1.0,
+        "max_err": 1.252e-06
+      },
+      "speedup_vs_iron_default": null,
+      "speedup_vs_tile_only": null
+    },
+    {
+      "workload": "Qwen2.5-3B-ffn_up",
+      "shape": [
+        512,
+        2048,
+        11008
+      ],
+      "iron_default": {
+        "label": "iron_default",
+        "M": 512,
+        "K": 2048,
+        "N": 11008,
+        "tile": [
+          32,
+          32,
+          32
+        ],
+        "b_packed": false,
+        "status": "ok",
+        "compile_s": 1.41,
+        "med_ms": 64.6634,
+        "min_ms": 64.4735,
+        "tflops": 0.357,
+        "cos": 1.0,
+        "max_err": 7.451e-07
+      },
+      "iron_tile64": {
+        "label": "iron_tile64",
+        "M": 512,
+        "K": 2048,
+        "N": 11008,
+        "tile": [
+          64,
+          32,
+          64
+        ],
+        "b_packed": false,
+        "status": "ok",
+        "compile_s": 1.53,
+        "med_ms": 27.3233,
+        "min_ms": 27.0719,
+        "tflops": 0.845,
+        "cos": 1.0,
+        "max_err": 7.451e-07
+      },
+      "orbit_full": {
+        "label": "orbit_full",
+        "M": 512,
+        "K": 2048,
+        "N": 11008,
+        "tile": [
+          64,
+          32,
+          64
+        ],
+        "b_packed": true,
+        "status": "ok",
+        "compile_s": 1.19,
+        "med_ms": 23.4827,
+        "min_ms": 23.1928,
+        "tflops": 0.983,
+        "cos": 1.0,
+        "max_err": 7.451e-07
+      },
+      "speedup_vs_iron_default": 2.754,
+      "speedup_vs_tile_only": 1.164
+    }
+  ]
+}
