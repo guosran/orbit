@@ -8,6 +8,7 @@
 #include "Taskflow/ProgramAllSearch.h"
 #include "Taskflow/ProgramDataRetention.h"
 #include "Taskflow/ProgramHeterogeneousSearch.h"
+#include "Taskflow/VEK280Codegen.h"
 #include "Taskflow/ProgramInvocationEvaluation.h"
 #include "Taskflow/ProgramJointMILP.h"
 #include "Taskflow/ProgramJointSearch.h"
@@ -131,6 +132,10 @@ static cl::opt<bool> heterogeneousDomainSearch(
 static cl::opt<bool> heterogeneousDomainChainingSearch(
     "heterogeneous-domain-chaining-search", cl::init(true),
     cl::desc("Search both chained and unchained streaming accelerator regions"));
+static cl::opt<std::string> emitVEK280Dir(
+    "emit-vek280",
+    cl::desc("Emit auto-generated VEK280 AIE graph, system.cfg, and host "
+             "schedule from --heterogeneous-domain-search into this directory"));
 static cl::opt<bool> genericAnalyze("generic-analyze"),
     genericMap("generic-map"), lowerAIR("lower-to-air"),
     nativeInterface("native-interface"), airPassPipeline("air-pass-pipeline"),
@@ -323,6 +328,10 @@ int main(int argc, char **argv) {
         serializeHeterogeneousDomainSearchResult(target, problem, searchRes);
     if (!writeJSON(searchOutput, outJson))
       return fatal(error);
+    if (!emitVEK280Dir.empty()) {
+      if (!emitVEK280Project(target, problem, searchRes, emitVEK280Dir, error))
+        return fatal(error);
+    }
     return searchRes.found ? 0 : 1;
   }
   std::string normalizedSourceText, specializedSourceText;

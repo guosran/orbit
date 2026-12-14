@@ -1,0 +1,412 @@
+#include "Taskflow/VEK280Codegen.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/raw_ostream.h"
+#include <algorithm>
+#include <regex>
+#include <sstream>
+
+using namespace orbit::taskflow;
+
+namespace {
+
+struct ParsedAieTask {
+  std::string taskId;
+  std::string candidateId;
+  std::string domain;
+  bool isGemm = false;
+  int kStages = 1;
+  int nLanes = 1;
+  int cores = 0;
+  int plios = 0;
+  double computeMs = 0.0;
+  double startMs = 0.0;
+  double endMs = 0.0;
+  int colStart = 0;
+  int rowStart = 0;
+};
+
+bool writeFileText(const std::string &path, const std::string &content,
+                   std::string &error) {
+  std::error_code ec;
+  llvm::raw_fd_ostream out(path, ec);
+  if (ec) {
+    error = "VEK280 codegen: cannot open " + path + ": " + ec.message();
+    return false;
+  }
+  out << content;
+  out.close();
+  if (out.has_error()) {
+    error = "VEK280 codegen: write error on " + path + ": " +
+            out.error().message();
+    out.clear_error();
+    return false;
+  }
+  return true;
+}
+
+std::string sanitizeIdent(const std::string &s) {
+  std::string out;
+  out.reserve(s.size());
+  for (char c : s) {
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '_')
+      out.push_back(c);
+    else
+      out.push_back('_');
+  }
+  return out;
+}
+
+ParsedAieTask parseTaskInfo(const HeterogeneousDomainMappingChoice &choice,
+                            const HeterogeneousDomainSearchResult &result,
+                            size_t idx) {
+  ParsedAieTask info;
+  const auto &t = choice.tasks[idx];
+  info.taskId = t.id;
+  info.candidateId = idx < result.bestTaskCandidateIds.size()
+                         ? result.bestTaskCandidateIds[idx]
+                         : t.domain;
+  info.domain = t.domain;
+  info.computeMs = t.computeMs;
+  info.startMs = idx < result.bestEvaluation.taskStartMs.size()
+                     ? result.bestEvaluation.taskStartMs[idx]
+                     : 0.0;
+  info.endMs = idx < result.bestEvaluation.taskEndMs.size()
+                   ? result.bestEvaluation.taskEndMs[idx]
+                   : 0.0;
+
+  if (auto it = t.staticResourceDemands.find("aie_ml_cores");
+      it != t.staticResourceDemands.end())
+    info.cores = int(it->second);
+  if (auto it = t.staticResourceDemands.find("aie_plio_ports");
+      it != t.staticResourceDemands.end())
+    info.plios = int(it->second);
+
+  // Match "_aie_<K>x<N>_<C>c" for 2D cascade GEMM tasks.
+  static const std::regex kGemmRe(R"(_aie_(\d+)x(\d+)_(\d+)c)");
+  static const std::regex kVecRe(R"(_aie_(\d+)c)");
+  std::smatch m;
+  if (std::regex_search(info.candidateId, m, kGemmRe)) {
+    info.isGemm = true;
+    info.kStages = std::stoi(m[1].str());
+    info.nLanes = std::stoi(m[2].str());
+    if (info.cores == 0)
+      info.cores = std::stoi(m[3].str());
+  } else if (std::regex_search(info.candidateId, m, kVecRe)) {
+    info.isGemm = false;
+    info.cores = std::stoi(m[1].str());
+    info.kStages = std::min(info.cores, 8);
+    info.nLanes = (info.cores + info.kStages - 1) / info.kStages;
+  } else if (info.domain == "aie.array") {
+    // Fallback for fixed 32-core AIE candidate names (e.g., qkv_aie_32core).
+    info.isGemm = info.taskId.find("proj") != std::string::npos ||
+                  info.taskId.find("gemm") != std::string::npos;
+    if (info.cores == 0)
+      info.cores = 32;
+    info.kStages = 4;
+    info.nLanes = std::max(1, info.cores / 4);
+  }
+  return info;
+}
+
+std::string vectorKernelFn(const std::string &taskId) {
+  if (taskId.find("rmsnorm") != std::string::npos)
+    return "aie_bf16_rmsnorm_v1";
+  if (taskId.find("swiglu") != std::string::npos)
+    return "aie_bf16_swiglu_v1";
+  if (taskId.find("attn") != std::string::npos ||
+      taskId.find("rope") != std::string::npos)
+    return "aie_bf16_gqa_attn_v1";
+  return "aie_bf16_vec_op_v1";
+}
+
+} // namespace
+
+bool orbit::taskflow::emitVEK280Project(
+    const StaticConfig &target,
+    const HeterogeneousDomainSearchProblem &problem,
+    const HeterogeneousDomainSearchResult &result,
+    const std::string &outputDir, std::string &error) {
+  if (!result.found) {
+    error = "VEK280 codegen: cannot emit project from infeasible search result";
+    return false;
+  }
+  if (auto ec = llvm::sys::fs::create_directories(outputDir)) {
+    error = "VEK280 codegen: cannot create " + outputDir + ": " + ec.message();
+    return false;
+  }
+
+  std::vector<ParsedAieTask> tasks;
+  tasks.reserve(result.bestChoice.tasks.size());
+  // Simple exact 2D shelf floorplanner on VEK280's 38 cols x 8 rows AIE-ML
+  // array (reserving cols 0..1 for platform/NoC, usable cols 2..37 = 36 cols).
+  bool grid[38][8] = {};
+  auto placeRect = [&](int wCols, int hRows, int &outCol, int &outRow) -> bool {
+    for (int c = 2; c + wCols <= 38; ++c) {
+      for (int r = 0; r + hRows <= 8; ++r) {
+        bool ok = true;
+        for (int dc = 0; dc < wCols && ok; ++dc)
+          for (int dr = 0; dr < hRows && ok; ++dr)
+            if (grid[c + dc][r + dr])
+              ok = false;
+        if (ok) {
+          for (int dc = 0; dc < wCols; ++dc)
+            for (int dr = 0; dr < hRows; ++dr)
+              grid[c + dc][r + dr] = true;
+          outCol = c;
+          outRow = r;
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  int maxUsedCol = 0;
+  int totalAieCores = 0;
+  int totalPlioPorts = 0;
+  for (size_t i = 0; i < result.bestChoice.tasks.size(); ++i) {
+    auto info = parseTaskInfo(result.bestChoice, result, i);
+    if (info.domain == "aie.array") {
+      int wCols = std::max(1, info.nLanes);
+      int hRows = std::max(1, std::min(8, info.kStages));
+      if (!placeRect(wCols, hRows, info.colStart, info.rowStart)) {
+        error = "VEK280 codegen: 2D floorplanner could not pack task '" +
+                info.taskId + "' (" + std::to_string(wCols) + "x" +
+                std::to_string(hRows) + ") into 38x8 AIE-ML array";
+        return false;
+      }
+      maxUsedCol = std::max(maxUsedCol, info.colStart + wCols - 1);
+      totalAieCores += info.cores;
+      totalPlioPorts += info.plios;
+    }
+    tasks.push_back(std::move(info));
+  }
+
+  // 1. Emit generated_aie_graph.h
+  {
+    std::ostringstream ss;
+    ss << "// AUTO-GENERATED BY ORBIT (taskflow-opt --emit-vek280)\n"
+       << "// Target: AMD Versal AI Edge VEK280 (xcve2802, 38x8 = 304 AIE-ML cores)\n"
+       << "// Total AIE-ML cores: " << totalAieCores
+       << " | Total PLIO ports: " << totalPlioPorts
+       << " | Submissions/layer: " << result.bestEvaluation.submissionCount
+       << "\n#pragma once\n#include <adf.h>\n#include <string>\n"
+       << "#include \"aie_bf16_gemm_v3.h\"\n"
+       << "#include \"aie_nonlinear_kernels.h\"\n\n"
+       << "class OrbitGeneratedVEK280Graph : public adf::graph {\npublic:\n";
+
+    for (const auto &t : tasks) {
+      if (t.domain != "aie.array")
+        continue;
+      std::string id = sanitizeIdent(t.taskId);
+      if (t.isGemm) {
+        ss << "  // GEMM stage '" << t.taskId << "': " << t.kStages << "x"
+           << t.nLanes << " = " << t.cores << " AIE-ML cores (cols "
+           << t.colStart << ".." << (t.colStart + t.nLanes - 1) << ")\n";
+        ss << "  adf::input_plio  " << id << "_in_a[" << t.kStages << "];\n";
+        ss << "  adf::input_plio  " << id << "_in_cfg[" << t.kStages << "];\n";
+        ss << "  adf::input_plio  " << id << "_in_b[" << t.kStages << "]["
+           << t.nLanes << "];\n";
+        ss << "  adf::output_plio " << id << "_out_c[" << t.nLanes << "];\n";
+        ss << "  adf::kernel      " << id << "_k[" << t.kStages << "]["
+           << t.nLanes << "];\n\n";
+      } else {
+        ss << "  // Vector stage '" << t.taskId << "': " << t.cores
+           << " AIE-ML cores (MemTile-connected, 0 PLIO)\n";
+        ss << "  adf::kernel " << id << "_vec[" << t.cores << "];\n\n";
+      }
+    }
+
+    ss << "  OrbitGeneratedVEK280Graph() {\n";
+    for (const auto &t : tasks) {
+      if (t.domain != "aie.array")
+        continue;
+      std::string id = sanitizeIdent(t.taskId);
+      if (t.isGemm) {
+        ss << "    // --- Wire GEMM stage: " << t.taskId << " (" << t.kStages
+           << "x" << t.nLanes << ") ---\n";
+        ss << "    for (int s = 0; s < " << t.kStages << "; ++s) {\n";
+        ss << "      " << id << "_in_a[s] = adf::input_plio::create(\"" << id
+           << "_plio_a\" + std::to_string(s), adf::plio_128_bits);\n";
+        ss << "      " << id << "_in_cfg[s] = adf::input_plio::create(\"" << id
+           << "_plio_cfg\" + std::to_string(s), adf::plio_32_bits);\n";
+        ss << "    }\n";
+        ss << "    for (int n = 0; n < " << t.nLanes << "; ++n) {\n";
+        ss << "      " << id << "_out_c[n] = adf::output_plio::create(\"" << id
+           << "_plio_c\" + std::to_string(n), adf::plio_128_bits);\n";
+        ss << "      for (int s = 0; s < " << t.kStages << "; ++s) {\n";
+        ss << "        " << id << "_in_b[s][n] = adf::input_plio::create(\""
+           << id << "_plio_b_k\" + std::to_string(s) + \"_n\" + std::to_string(n), "
+           << "adf::plio_128_bits);\n";
+        if (t.kStages == 1) {
+          ss << "        " << id
+             << "_k[s][n] = adf::kernel::create(aie_bf16_gemm_ksolo);\n";
+        } else {
+          ss << "        if (s == 0) " << id
+             << "_k[s][n] = adf::kernel::create(aie_bf16_gemm_kfirst);\n";
+          ss << "        else if (s < " << (t.kStages - 1) << ") " << id
+             << "_k[s][n] = adf::kernel::create(aie_bf16_gemm_kmid);\n";
+          ss << "        else " << id
+             << "_k[s][n] = adf::kernel::create(aie_bf16_gemm_klast);\n";
+        }
+        ss << "        adf::source(" << id
+           << "_k[s][n]) = \"aie_bf16_gemm_v3.cc\";\n";
+        ss << "        adf::runtime<ratio>(" << id << "_k[s][n]) = 0.9;\n";
+        ss << "        adf::location<adf::kernel>(" << id
+           << "_k[s][n]) = adf::tile(" << t.colStart << " + n, " << t.rowStart
+           << " + s);\n";
+        ss << "        adf::connect(" << id << "_in_a[s].out[0], " << id
+           << "_k[s][n].in[0]);\n";
+        ss << "        adf::connect(" << id << "_in_b[s][n].out[0], " << id
+           << "_k[s][n].in[1]);\n";
+        ss << "        adf::connect<adf::stream>(" << id
+           << "_in_cfg[s].out[0], " << id << "_k[s][n].in[2]);\n";
+        if (t.kStages == 1) {
+          ss << "        adf::connect(" << id << "_k[s][n].out[0], " << id
+             << "_out_c[n].in[0]);\n";
+        } else {
+          ss << "        if (s > 0) adf::connect<adf::cascade>(" << id
+             << "_k[s - 1][n].out[0], " << id << "_k[s][n].in[3]);\n";
+          ss << "        if (s == " << (t.kStages - 1) << ") adf::connect("
+             << id << "_k[s][n].out[0], " << id << "_out_c[n].in[0]);\n";
+        }
+        ss << "      }\n    }\n\n";
+      } else {
+        std::string fn = vectorKernelFn(t.taskId);
+        ss << "    // --- Wire Vector stage: " << t.taskId << " (" << t.cores
+           << " cores, MemTile) ---\n";
+        ss << "    for (int c = 0; c < " << t.cores << "; ++c) {\n";
+        ss << "      " << id << "_vec[c] = adf::kernel::create(" << fn
+           << ");\n";
+        ss << "      adf::source(" << id
+           << "_vec[c]) = \"aie_nonlinear_kernels.cc\";\n";
+        ss << "      adf::runtime<ratio>(" << id << "_vec[c]) = 0.85;\n";
+        ss << "      adf::location<adf::kernel>(" << id
+           << "_vec[c]) = adf::tile(" << t.colStart << " + (c / " << t.kStages
+           << "), " << t.rowStart << " + (c % " << t.kStages << "));\n";
+        ss << "    }\n\n";
+      }
+    }
+    ss << "  }\n};\n";
+    if (!writeFileText(outputDir + "/generated_aie_graph.h", ss.str(), error))
+      return false;
+  }
+
+  // 2. Emit generated_system.cfg
+  {
+    std::ostringstream ss;
+    ss << "# AUTO-GENERATED BY ORBIT (taskflow-opt --emit-vek280)\n"
+       << "# PL dedicated strictly to Layout / Q4_G32 Dequant / URAM Cache;\n"
+       << "# AIE-ML handles all GEMM + non-linear compute (" << totalAieCores
+       << "/304 cores, " << totalPlioPorts << " PLIOs).\n\n"
+       << "[connectivity]\n";
+
+    for (const auto &t : tasks) {
+      if (t.domain != "aie.array" || !t.isGemm)
+        continue;
+      std::string id = sanitizeIdent(t.taskId);
+      ss << "nk=orbit_pl_act_engine_v3:1:act_" << id << "\n";
+      ss << "nk=orbit_pl_wgt_q4_512:1:wgt_" << id << "\n";
+      ss << "nk=orbit_pl_out_unpacker_v3:1:out_" << id << "\n";
+      ss << "sp=act_" << id << ".ddr_a:LPDDR\n";
+      for (int p = 0; p < 4; ++p)
+        ss << "sp=wgt_" << id << ".ddr_q4_" << p << ":LPDDR\n";
+      ss << "sp=out_" << id << ".ddr_c:LPDDR\n";
+      ss << "sp=out_" << id << ".telemetry_out:LPDDR\n\n";
+
+      for (int s = 0; s < t.kStages; ++s) {
+        ss << "sc=act_" << id << ".m_axis_a" << s << ":ai_engine_0." << id
+           << "_plio_a" << s << "\n";
+        ss << "sc=act_" << id << ".m_axis_cfg" << s << ":ai_engine_0." << id
+           << "_plio_cfg" << s << "\n";
+      }
+      for (int n = 0; n < t.nLanes; ++n) {
+        for (int s = 0; s < t.kStages; ++s) {
+          ss << "sc=wgt_" << id << ".m_b_k" << s << "_n" << n
+             << ":ai_engine_0." << id << "_plio_b_k" << s << "_n" << n << "\n";
+        }
+        ss << "sc=ai_engine_0." << id << "_plio_c" << n << ":out_" << id
+           << ".s_axis_c" << n << "\n";
+      }
+      ss << "\n";
+    }
+
+    ss << "[clock]\n";
+    for (const auto &t : tasks) {
+      if (t.domain != "aie.array" || !t.isGemm)
+        continue;
+      std::string id = sanitizeIdent(t.taskId);
+      ss << "id=2:act_" << id << "\n";
+      ss << "id=2:wgt_" << id << "\n";
+      ss << "id=2:out_" << id << "\n";
+    }
+    ss << "\n[vivado]\nsynth.jobs=1\nimpl.jobs=1\nparam=general.maxThreads=2\n";
+    if (!writeFileText(outputDir + "/generated_system.cfg", ss.str(), error))
+      return false;
+  }
+
+  // 3. Emit generated_host_schedule.h
+  {
+    std::ostringstream ss;
+    ss << "// AUTO-GENERATED BY ORBIT (taskflow-opt --emit-vek280)\n"
+       << "#pragma once\n#include <cstdint>\n\n"
+       << "namespace orbit::vek280_gen {\n\n"
+       << "enum class ExecDomain : int { PS_ARM = 0, PL_FABRIC = 1, AIE_ARRAY = 2 };\n\n"
+       << "struct TaskScheduleEntry {\n"
+       << "  const char *task_id;\n"
+       << "  const char *candidate_id;\n"
+       << "  ExecDomain domain;\n"
+       << "  int k_stages;\n"
+       << "  int n_lanes;\n"
+       << "  int aie_cores;\n"
+       << "  int plio_ports;\n"
+       << "  double est_start_ms;\n"
+       << "  double est_end_ms;\n"
+       << "};\n\n"
+       << "inline constexpr int kSubmissionsPerLayer = "
+       << result.bestEvaluation.submissionCount << ";\n"
+       << "inline constexpr int kTotalAieCores = " << totalAieCores << ";\n"
+       << "inline constexpr int kTotalPlioPorts = " << totalPlioPorts << ";\n"
+       << "inline constexpr bool kChainStreamingRegions = "
+       << (result.bestChoice.chainStreamingRegions ? "true" : "false")
+       << ";\n"
+       << "inline constexpr double kPredictedLayerMakespanMs = "
+       << result.bestEvaluation.makespanMs << ";\n\n"
+       << "inline constexpr TaskScheduleEntry kLayerSchedule[] = {\n";
+    for (const auto &t : tasks) {
+      std::string domEnum = "ExecDomain::PS_ARM";
+      if (t.domain == "pl.fabric")
+        domEnum = "ExecDomain::PL_FABRIC";
+      else if (t.domain == "aie.array")
+        domEnum = "ExecDomain::AIE_ARRAY";
+      ss << "    {\"" << t.taskId << "\", \"" << t.candidateId << "\", "
+         << domEnum << ", " << t.kStages << ", " << t.nLanes << ", " << t.cores
+         << ", " << t.plios << ", " << t.startMs << ", " << t.endMs << "},\n";
+    }
+    ss << "};\n"
+       << "inline constexpr int kLayerTaskCount = " << tasks.size() << ";\n\n"
+       << "} // namespace orbit::vek280_gen\n";
+    if (!writeFileText(outputDir + "/generated_host_schedule.h", ss.str(),
+                       error))
+      return false;
+  }
+
+  // 4. Emit Makefile
+  {
+    std::ostringstream ss;
+    ss << "# AUTO-GENERATED BY ORBIT (taskflow-opt --emit-vek280)\n"
+       << "PLAT ?= /tools/Xilinx/Vitis/2024.2/base_platforms/xilinx_vek280_base_202420_1/xilinx_vek280_base_202420_1.xpfm\n"
+       << "AARCH64_CXX ?= /tools/Xilinx/Vitis/2024.2/gnu/aarch64/lin/aarch64-linux/bin/aarch64-linux-gnu-g++\n"
+       << "PRIM_DIR ?= $(CURDIR)\n\n"
+       << "all: libadf.a host_check\n\n"
+       << "libadf.a: generated_aie_graph.h\n"
+       << "\tv++ -c --mode aie --target hw --platform $(PLAT) --include $(PRIM_DIR)/aie --include . \\\n"
+       << "\t    --work_dir build_aie --aie.Xelfgen=\"-j1\" $(PRIM_DIR)/aie/orbit_generated_graph.cpp -o $@\n\n"
+       << "host_check: generated_host_schedule.h\n"
+       << "\t$(AARCH64_CXX) -O3 -std=c++17 -fsyntax-only generated_host_schedule.h\n";
+    if (!writeFileText(outputDir + "/Makefile", ss.str(), error))
+      return false;
+  }
+
+  return true;
+}
