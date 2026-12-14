@@ -82,9 +82,29 @@ static beat128_t dequant_8_bf16(ap_uint<32> q8_bits, ap_uint<16> scale) {
   return out;
 }
 
+// Decoupled pure-sequential AXI512 burst reader (ZERO conditional branches!).
+// Unlocks full 256-beat (16 KB) continuous AXI bursts across all 4 LPDDR4 channels.
 template <int PORT_ID>
-static void weight_q4_512_worker(
+static void ddr_q4_burst_reader(
     const beat512_t *ddr_q4,
+    hls::stream<beat512_t> &q4_fifo,
+    uint32_t m_tiles,
+    uint32_t n_blocks,
+    uint32_t k_steps) {
+#pragma HLS INLINE off
+  const uint64_t beats_per_m =
+      uint64_t(n_blocks) * uint64_t(k_steps) * TILE_Q4_BEATS;
+  for (uint32_t m_blk = 0; m_blk < m_tiles; ++m_blk) {
+    for (uint64_t i = 0; i < beats_per_m; ++i) {
+#pragma HLS PIPELINE II=1
+      q4_fifo.write(ddr_q4[i]);
+    }
+  }
+}
+
+template <int PORT_ID>
+static void q4_dequant_emitter(
+    hls::stream<beat512_t> &q4_fifo,
     hls::stream<plio_pkt_t> &m_k0_e,
     hls::stream<plio_pkt_t> &m_k0_o,
     hls::stream<plio_pkt_t> &m_k1_e,
@@ -114,7 +134,6 @@ static void weight_q4_512_worker(
 #pragma HLS BIND_STORAGE variable=s_pair type=ram_2p impl=lutram
 
   const uint32_t total_tiles = m_tiles * n_blocks * k_steps;
-  uint32_t m_blk = 0, n_blk = 0, k_blk = 0;
 
   for (uint32_t step = 0; step <= total_tiles; ++step) {
     const int wr_pp = step & 1;
@@ -122,14 +141,10 @@ static void weight_q4_512_worker(
     const bool do_load = (step < total_tiles);
     const bool do_emit = (step > 0);
 
-    // 100% contiguous 9 KB sequential burst per tile!
-    const uint64_t tile_base =
-        (uint64_t(n_blk) * uint64_t(k_steps) + uint64_t(k_blk)) * TILE_Q4_BEATS;
-
     for (uint32_t t = 0; t < 256; ++t) {
 #pragma HLS PIPELINE II=1
       if (do_load && t < 144) {
-        beat512_t w512 = ddr_q4[tile_base + t];
+        beat512_t w512 = q4_fifo.read();
         for (int s = 0; s < 4; ++s) {
 #pragma HLS UNROLL
           beat128_t w = w512.range(s * 128 + 127, s * 128);
@@ -190,21 +205,31 @@ static void weight_q4_512_worker(
         m_k3_e.write(pe[3]); m_k3_o.write(po[3]);
       }
     }
-
-    if (do_load) {
-      if (k_blk + 1 < k_steps) {
-        k_blk++;
-      } else {
-        k_blk = 0;
-        if (n_blk + 1 < n_blocks) {
-          n_blk++;
-        } else {
-          n_blk = 0;
-          m_blk++;
-        }
-      }
-    }
   }
+}
+
+template <int PORT_ID>
+static void weight_q4_512_worker(
+    const beat512_t *ddr_q4,
+    hls::stream<plio_pkt_t> &m_k0_e,
+    hls::stream<plio_pkt_t> &m_k0_o,
+    hls::stream<plio_pkt_t> &m_k1_e,
+    hls::stream<plio_pkt_t> &m_k1_o,
+    hls::stream<plio_pkt_t> &m_k2_e,
+    hls::stream<plio_pkt_t> &m_k2_o,
+    hls::stream<plio_pkt_t> &m_k3_e,
+    hls::stream<plio_pkt_t> &m_k3_o,
+    uint32_t m_tiles,
+    uint32_t n_blocks,
+    uint32_t k_steps) {
+#pragma HLS INLINE off
+#pragma HLS DATAFLOW
+  hls::stream<beat512_t, 512> q4_fifo;
+#pragma HLS STREAM variable=q4_fifo depth=512
+  ddr_q4_burst_reader<PORT_ID>(ddr_q4, q4_fifo, m_tiles, n_blocks, k_steps);
+  q4_dequant_emitter<PORT_ID>(q4_fifo, m_k0_e, m_k0_o, m_k1_e, m_k1_o,
+                              m_k2_e, m_k2_o, m_k3_e, m_k3_o,
+                              m_tiles, n_blocks, k_steps);
 }
 
 extern "C" void orbit_pl_wgt_q4_512(
