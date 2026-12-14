@@ -140,8 +140,10 @@ bool orbit::taskflow::validateMemoryArchitecture(const StaticConfig &c,
     if (r.id.empty() || !ids.insert(r.id).second || r.capacity <= 0 ||
         (r.kind == "compute" && r.device.empty()) || !domain(r.domain) ||
         (r.kind != "compute" && r.kind != "communication" &&
-         r.kind != "transfer" && r.kind != "submission" && r.kind != "shared"))
-      return fail(e, "invalid resource/domain/capacity");
+         r.kind != "transfer" && r.kind != "submission" && r.kind != "shared") ||
+        (r.allocationMode != "temporal" &&
+         r.allocationMode != "spatial_static"))
+      return fail(e, "invalid resource/domain/capacity/allocation_mode");
   std::map<std::string, int> sharedState;
   std::function<bool(const StaticResource &)> sharedVisit = [&](const auto &r) {
     if (sharedState[r.id] == 1)
@@ -189,8 +191,16 @@ bool orbit::taskflow::validateMemoryArchitecture(const StaticConfig &c,
         !domain(l.domain) || l.minBytes < 0 || l.maxBytes < l.minBytes ||
         l.temporaryBytes < 0 || !std::isfinite(l.latencyMs) ||
         l.latencyMs < 0 || !std::isfinite(l.bandwidthBytesPerMs) ||
-        l.bandwidthBytesPerMs < 0)
+        l.bandwidthBytesPerMs < 0 ||
+        (l.transferMode != "materialized" && l.transferMode != "streaming") ||
+        !std::isfinite(l.initiationIntervalMs) || l.initiationIntervalMs < 0 ||
+        l.fifoDepthBytes < 0 || l.maxDims < 0 || l.maxStrideBytes < 0)
       return fail(e, "invalid transfer path/resource/domain/cost");
+    for (const auto &demand : l.staticResourceDemands) {
+      auto target = resource(c, demand.first);
+      if (!target || demand.second <= 0)
+        return fail(e, "invalid link static resource demand: " + demand.first);
+    }
   }
   return true;
 }
@@ -254,6 +264,8 @@ orbit::taskflow::serializeMemoryArchitecture(const StaticConfig &c) {
         shares[a.first] = a.second;
       x["shared_resources"] = std::move(shares);
     }
+    if (r.allocationMode != "temporal")
+      x["allocation_mode"] = r.allocationMode;
     resources.push_back(std::move(x));
   }
   for (const auto &m : c.memories) {
@@ -271,30 +283,48 @@ orbit::taskflow::serializeMemoryArchitecture(const StaticConfig &c) {
       entry["alignment_bytes"] = m.alignmentBytes;
     memories.push_back(std::move(entry));
   }
-  for (const auto &l : c.links)
-    links.push_back(O{{"id", l.id},
-                      {"source", l.source},
-                      {"target", l.target},
-                      {"resource", l.resource},
-                      {"domain", l.domain},
-                      {"latency_ms", l.latencyMs},
-                      {"bandwidth_bytes_per_ms", l.bandwidthBytesPerMs},
-                      {"min_bytes", l.minBytes},
-                      {"max_bytes", l.maxBytes},
-                      {"temporary_bytes", l.temporaryBytes},
-                      {"source_layout", l.sourceLayout},
-                      {"target_layout", l.targetLayout},
-                      {"source_dtype", l.sourceDtype},
-                      {"target_dtype", l.targetDtype},
-                      {"memory", l.memory},
-                      {"source_device", l.sourceDevice},
-                      {"target_device", l.targetDevice},
-                      {"provenance", O{{"kind", l.provenance.kind},
-                                       {"source", l.provenance.source}}},
-                      {"cost_status",
-                       l.bandwidthBytesPerMs > 0 && !l.provenance.source.empty()
-                           ? "target_estimate"
-                           : "uncalibrated"}});
+  for (const auto &l : c.links) {
+    O entry{{"id", l.id},
+            {"source", l.source},
+            {"target", l.target},
+            {"resource", l.resource},
+            {"domain", l.domain},
+            {"latency_ms", l.latencyMs},
+            {"bandwidth_bytes_per_ms", l.bandwidthBytesPerMs},
+            {"min_bytes", l.minBytes},
+            {"max_bytes", l.maxBytes},
+            {"temporary_bytes", l.temporaryBytes},
+            {"source_layout", l.sourceLayout},
+            {"target_layout", l.targetLayout},
+            {"source_dtype", l.sourceDtype},
+            {"target_dtype", l.targetDtype},
+            {"memory", l.memory},
+            {"source_device", l.sourceDevice},
+            {"target_device", l.targetDevice},
+            {"provenance", O{{"kind", l.provenance.kind},
+                             {"source", l.provenance.source}}},
+            {"cost_status",
+             l.bandwidthBytesPerMs > 0 && !l.provenance.source.empty()
+                 ? "target_estimate"
+                 : "uncalibrated"}};
+    if (l.transferMode != "materialized")
+      entry["transfer_mode"] = l.transferMode;
+    if (l.initiationIntervalMs > 0)
+      entry["initiation_interval_ms"] = l.initiationIntervalMs;
+    if (l.fifoDepthBytes > 0)
+      entry["fifo_depth_bytes"] = l.fifoDepthBytes;
+    if (l.maxDims > 0)
+      entry["max_dims"] = l.maxDims;
+    if (l.maxStrideBytes > 0)
+      entry["max_stride_bytes"] = l.maxStrideBytes;
+    if (!l.staticResourceDemands.empty()) {
+      O demands;
+      for (const auto &d : l.staticResourceDemands)
+        demands[d.first] = d.second;
+      entry["static_resource_demands"] = std::move(demands);
+    }
+    links.push_back(std::move(entry));
+  }
   return O{{"domains", std::move(domains)},
            {"resources", std::move(resources)},
            {"memories", std::move(memories)},
@@ -335,13 +365,15 @@ bool orbit::taskflow::parseMemoryArchitecture(const V &v, StaticConfig &c,
     return fail(e, "resources/memories/links arrays required");
   for (const auto &v : *rs) {
     auto x = v.getAsObject();
-    if (!x || !textFields(*x, {"id", "kind", "device", "domain"}, e))
+    if (!x || !textFields(*x, {"id", "kind", "device", "domain", "allocation_mode"}, e))
       return fail(e, "invalid resource");
     auto n = x->getInteger("capacity");
     if (!n)
       return fail(e, "resource capacity required");
     StaticResource r{string(*x, "id"), string(*x, "kind"), string(*x, "device"),
                      *n, string(*x, "domain")};
+    if (auto mode = x->getString("allocation_mode"))
+      r.allocationMode = mode->str();
     if (auto value = x->get("shared_resources")) {
       auto shares = value->getAsObject();
       if (!shares)
@@ -397,7 +429,8 @@ bool orbit::taskflow::parseMemoryArchitecture(const V &v, StaticConfig &c,
         !textFields(*x,
                     {"id", "source", "target", "resource", "domain", "memory",
                      "source_device", "target_device", "source_layout",
-                     "target_layout", "source_dtype", "target_dtype"},
+                     "target_layout", "source_dtype", "target_dtype",
+                     "transfer_mode"},
                     e))
       return fail(e, "invalid link");
     StaticTransfer l;
@@ -433,6 +466,34 @@ bool orbit::taskflow::parseMemoryArchitecture(const V &v, StaticConfig &c,
     l.targetDevice = string(*x, "target_device");
     if (auto p = x->getObject("provenance"))
       l.provenance = {string(*p, "kind"), string(*p, "source")};
+    if (auto mode = x->getString("transfer_mode"))
+      l.transferMode = mode->str();
+    if (const V *p = x->get("initiation_interval_ms")) {
+      auto n = p->getAsNumber();
+      if (!n)
+        return fail(e, "invalid link initiation_interval_ms");
+      l.initiationIntervalMs = *n;
+    }
+    for (auto entry : {std::make_pair("fifo_depth_bytes", &l.fifoDepthBytes),
+                       std::make_pair("max_dims", &l.maxDims),
+                       std::make_pair("max_stride_bytes", &l.maxStrideBytes)})
+      if (const V *p = x->get(entry.first)) {
+        auto n = p->getAsInteger();
+        if (!n)
+          return fail(e, "invalid link streaming/dma constraint");
+        *entry.second = *n;
+      }
+    if (auto value = x->get("static_resource_demands")) {
+      auto demands = value->getAsObject();
+      if (!demands)
+        return fail(e, "static_resource_demands must be integer object");
+      for (const auto &entry : *demands) {
+        auto n = entry.second.getAsInteger();
+        if (!n)
+          return fail(e, "invalid link static resource units");
+        l.staticResourceDemands[entry.first.str()] = *n;
+      }
+    }
     c.links.push_back(l);
   }
   return validateMemoryArchitecture(c, e);

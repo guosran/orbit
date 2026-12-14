@@ -1,0 +1,114 @@
+{
+  "domains": [
+    { "id": "versal.xcve2802", "parent": "", "kind": "chip" },
+    { "id": "ps.arm", "parent": "versal.xcve2802", "kind": "processor" },
+    { "id": "pl.fabric", "parent": "versal.xcve2802", "kind": "fpga_fabric" },
+    { "id": "aie.array", "parent": "versal.xcve2802", "kind": "spatial_array" }
+  ],
+  "resources": [
+    { "id": "arm_a72_neon", "kind": "compute", "device": "ps.arm", "capacity": 2, "domain": "ps.arm", "allocation_mode": "temporal" },
+    { "id": "aie_gemm_slot0", "kind": "compute", "device": "aie.array", "capacity": 1, "domain": "aie.array", "allocation_mode": "temporal" },
+    { "id": "aie_gemm_slot1", "kind": "compute", "device": "aie.array", "capacity": 1, "domain": "aie.array", "allocation_mode": "temporal" },
+    { "id": "aie_gemm_slot2", "kind": "compute", "device": "aie.array", "capacity": 1, "domain": "aie.array", "allocation_mode": "temporal" },
+    { "id": "aie_gemm_slot3", "kind": "compute", "device": "aie.array", "capacity": 1, "domain": "aie.array", "allocation_mode": "temporal" },
+    { "id": "aie_vec_slot0", "kind": "compute", "device": "aie.array", "capacity": 1, "domain": "aie.array", "allocation_mode": "temporal" },
+    { "id": "aie_vec_slot1", "kind": "compute", "device": "aie.array", "capacity": 1, "domain": "aie.array", "allocation_mode": "temporal" },
+    { "id": "aie_vec_slot2", "kind": "compute", "device": "aie.array", "capacity": 1, "domain": "aie.array", "allocation_mode": "temporal" },
+    { "id": "aie_vec_slot3", "kind": "compute", "device": "aie.array", "capacity": 1, "domain": "aie.array", "allocation_mode": "temporal" },
+    { "id": "pl_fabric_ip", "kind": "compute", "device": "pl.fabric", "capacity": 16, "domain": "pl.fabric", "allocation_mode": "temporal" },
+    { "id": "noc_dma", "kind": "transfer", "device": "versal.xcve2802", "capacity": 4, "domain": "versal.xcve2802", "allocation_mode": "temporal" },
+    { "id": "aie_ml_cores", "kind": "shared", "device": "aie.array", "capacity": 304, "domain": "aie.array", "allocation_mode": "spatial_static" },
+    { "id": "aie_plio_ports", "kind": "shared", "device": "aie.array", "capacity": 120, "domain": "aie.array", "allocation_mode": "spatial_static" },
+    { "id": "pl_lut", "kind": "shared", "device": "pl.fabric", "capacity": 520704, "domain": "pl.fabric", "allocation_mode": "spatial_static" },
+    { "id": "pl_bram", "kind": "shared", "device": "pl.fabric", "capacity": 600, "domain": "pl.fabric", "allocation_mode": "spatial_static" },
+    { "id": "pl_uram", "kind": "shared", "device": "pl.fabric", "capacity": 264, "domain": "pl.fabric", "allocation_mode": "spatial_static" },
+    { "id": "pl_dsp58", "kind": "shared", "device": "pl.fabric", "capacity": 1312, "domain": "pl.fabric", "allocation_mode": "spatial_static" }
+  ],
+  "memories": [
+    {
+      "id": "ddr_lpddr4",
+      "capacity_bytes": 8589934592,
+      "accessible_devices": ["ps.arm"],
+      "accessible_resources": ["arm_a72_neon"],
+      "domain": "ps.arm",
+      "kind": "system-lpddr4"
+    },
+    {
+      "id": "pl_uram_cache",
+      "capacity_bytes": 9961472,
+      "accessible_devices": ["pl.fabric"],
+      "accessible_resources": ["pl_fabric_ip"],
+      "domain": "pl.fabric",
+      "kind": "on-chip-uram"
+    },
+    {
+      "id": "aie_memtile_sram",
+      "capacity_bytes": 39845888,
+      "accessible_devices": ["aie.array"],
+      "accessible_resources": [
+        "aie_gemm_slot0", "aie_gemm_slot1", "aie_gemm_slot2", "aie_gemm_slot3",
+        "aie_vec_slot0", "aie_vec_slot1", "aie_vec_slot2", "aie_vec_slot3"
+      ],
+      "domain": "aie.array",
+      "kind": "on-chip-memtile"
+    }
+  ],
+  "links": [
+    {
+      "id": "aie_to_pl_plio",
+      "source": "aie_memtile_sram",
+      "target": "pl_uram_cache",
+      "resource": "noc_dma",
+      "latency_ms": 0.002,
+      "bandwidth_bytes_per_ms": 19200000.0,
+      "transfer_mode": "streaming",
+      "initiation_interval_ms": 0.0004
+    },
+    {
+      "id": "pl_to_aie_plio",
+      "source": "pl_uram_cache",
+      "target": "aie_memtile_sram",
+      "resource": "noc_dma",
+      "latency_ms": 0.002,
+      "bandwidth_bytes_per_ms": 19200000.0,
+      "transfer_mode": "streaming",
+      "initiation_interval_ms": 0.0004
+    },
+    {
+      "id": "ddr_to_aie_dma",
+      "source": "ddr_lpddr4",
+      "target": "aie_memtile_sram",
+      "resource": "noc_dma",
+      "latency_ms": 0.015,
+      "bandwidth_bytes_per_ms": 18000000.0,
+      "transfer_mode": "materialized"
+    },
+    {
+      "id": "aie_to_ddr_dma",
+      "source": "aie_memtile_sram",
+      "target": "ddr_lpddr4",
+      "resource": "noc_dma",
+      "latency_ms": 0.015,
+      "bandwidth_bytes_per_ms": 18000000.0,
+      "transfer_mode": "materialized"
+    },
+    {
+      "id": "ddr_to_pl",
+      "source": "ddr_lpddr4",
+      "target": "pl_uram_cache",
+      "resource": "noc_dma",
+      "latency_ms": 0.012,
+      "bandwidth_bytes_per_ms": 18000000.0,
+      "transfer_mode": "materialized"
+    },
+    {
+      "id": "pl_to_ddr",
+      "source": "pl_uram_cache",
+      "target": "ddr_lpddr4",
+      "resource": "noc_dma",
+      "latency_ms": 0.012,
+      "bandwidth_bytes_per_ms": 18000000.0,
+      "transfer_mode": "materialized"
+    }
+  ]
+}

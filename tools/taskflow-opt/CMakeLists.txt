@@ -231,6 +231,12 @@ target_link_libraries(taskflow-amoeba-program-graph-test PRIVATE MLIRTaskflowStr
 add_executable(taskflow-heterogeneous-mapping-test EXCLUDE_FROM_ALL ../../test/TaskflowGeneric/heterogeneous-mapping.cpp)
 target_link_libraries(taskflow-heterogeneous-mapping-test PRIVATE MLIRTaskflowStructured MLIRParser)
 
+add_executable(taskflow-heterogeneous-tree-pl-aie-test EXCLUDE_FROM_ALL ../../test/TaskflowGeneric/heterogeneous-tree-pl-aie.cpp)
+target_link_libraries(taskflow-heterogeneous-tree-pl-aie-test PRIVATE MLIRTaskflowStructured MLIRParser)
+
+add_executable(taskflow-heterogeneous-domain-search-test EXCLUDE_FROM_ALL ../../test/TaskflowGeneric/heterogeneous-domain-search.cpp)
+target_link_libraries(taskflow-heterogeneous-domain-search-test PRIVATE MLIRTaskflowStructured MLIRParser)
+
 add_executable(taskflow-mechanism-cost-test EXCLUDE_FROM_ALL ../../test/TaskflowGeneric/mechanism-cost.cpp)
 target_link_libraries(taskflow-mechanism-cost-test PRIVATE MLIRTaskflowStructured MLIRParser)
 

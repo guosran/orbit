@@ -1,9 +1,11 @@
 #include "Taskflow/ProgramHeterogeneousSearch.h"
+#include "Taskflow/ProgramTargetBinding.h"
 #include "Taskflow/StructuredProgram.h"
 #include "llvm/Support/raw_ostream.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <map>
 #include <set>
 using namespace orbit::taskflow;
 namespace j = llvm::json;
@@ -334,4 +336,678 @@ ProgramSearchResult orbit::taskflow::searchProgramHeterogeneous(
     report["wall_budget_exceeded"] = extra > 0;
   }
   return result;
+}
+
+namespace {
+bool validateDomainSearchProblem(
+    const StaticConfig &target,
+    const HeterogeneousDomainSearchProblem &problem, std::string &error) {
+  if (!validateMemoryArchitecture(target, error))
+    return false;
+  if (problem.taskCandidates.empty())
+    return fail(error, "taskCandidates must not be empty");
+  for (size_t i = 0; i < problem.taskCandidates.size(); ++i) {
+    if (problem.taskCandidates[i].empty())
+      return fail(error, "task " + std::to_string(i) + " has no candidates");
+  }
+  const size_t n = problem.taskCandidates.size();
+  for (size_t e = 0; e < problem.edges.size(); ++e) {
+    const auto &edge = problem.edges[e];
+    if (edge.producerTask >= n || edge.consumerTask >= n ||
+        edge.producerTask >= edge.consumerTask)
+      return fail(error, "edge " + std::to_string(e) +
+                             " must form a forward topological DAG");
+  }
+  return true;
+}
+
+// Compute the deduplicated list of link IDs considered for an edge.
+std::vector<std::string>
+collectEdgeLinkChoices(const StaticConfig &target,
+                       const HeterogeneousDomainEdgeCandidate &edge) {
+  std::vector<std::string> out;
+  std::set<std::string> seen;
+  if (!edge.candidateLinkIds.empty()) {
+    for (const auto &lid : edge.candidateLinkIds)
+      if (seen.insert(lid).second)
+        out.push_back(lid);
+    return out;
+  }
+  // Auto-discover: "" (same-memory or multi-hop fallback) + all declared links.
+  out.push_back("");
+  seen.insert("");
+  for (const auto &tr : target.links)
+    if (seen.insert(tr.id).second)
+      out.push_back(tr.id);
+  return out;
+}
+
+bool linkMatchesEndpoints(const StaticConfig &target,
+                          const HeterogeneousDomainEdgeCandidate &edge,
+                          const std::string &fromMem, const std::string &toMem,
+                          const std::string &linkId, bool autoDiscovered,
+                          bool &dmaRejected) {
+  dmaRejected = false;
+  std::string err;
+  if (linkId.empty()) {
+    if (fromMem == toMem)
+      return true;
+    // In auto-discovered mode, only use "" for multi-hop paths when no single
+    // direct explicit link connects fromMem -> toMem (avoids duplicate plans).
+    if (autoDiscovered) {
+      for (const auto &tr : target.links) {
+        if (tr.source == fromMem && tr.target == toMem) {
+          if (checkLinkDmaCapability(tr, edge.dims, edge.maxStrideBytes,
+                                     edge.payloadBytes, err))
+            return false;
+        }
+      }
+    }
+    std::vector<std::string> path;
+    if (!findMemoryPath(target, fromMem, toMem, path, err))
+      return false;
+    for (const auto &hop : path) {
+      auto link = programLink(target, hop);
+      if (!link || !checkLinkDmaCapability(*link, edge.dims,
+                                           edge.maxStrideBytes,
+                                           edge.payloadBytes, err)) {
+        dmaRejected = true;
+        return false;
+      }
+    }
+    return true;
+  }
+  auto link = programLink(target, linkId);
+  if (!link)
+    return false;
+  if (link->source != fromMem || link->target != toMem)
+    return false;
+  if (!checkLinkDmaCapability(*link, edge.dims, edge.maxStrideBytes,
+                              edge.payloadBytes, err)) {
+    dmaRejected = true;
+    return false;
+  }
+  return true;
+}
+
+int64_t totalSpatialUsage(const std::map<std::string, int64_t> &used) {
+  int64_t sum = 0;
+  for (const auto &kv : used)
+    sum += kv.second;
+  return sum;
+}
+} // namespace
+
+bool orbit::taskflow::buildHeterogeneousDomainSearchSpace(
+    const StaticConfig &target,
+    const HeterogeneousDomainSearchProblem &problem,
+    const HeterogeneousDomainSearchOptions &options, ProgramSearchSpace &space,
+    std::string &error) {
+  space = {};
+  if (!validateDomainSearchProblem(target, problem, error))
+    return false;
+  const size_t n = problem.taskCandidates.size();
+  const size_t m = problem.edges.size();
+
+  for (size_t i = 0; i < n; ++i) {
+    ProgramSearchDimension dim;
+    dim.id = "domain.task." + std::to_string(i);
+    dim.scope = "task." + std::to_string(i);
+    dim.status = "active";
+    dim.reason = "N-domain candidate placement";
+    for (size_t k = 0; k < problem.taskCandidates[i].size(); ++k) {
+      const auto &cand = problem.taskCandidates[i][k];
+      std::string cid = cand.candidateId.empty()
+                            ? (cand.spec.domain + "." + std::to_string(k))
+                            : cand.candidateId;
+      dim.choices.push_back(
+          {cid, j::Object{{"task", int64_t(i)},
+                          {"candidate", cid},
+                          {"domain", cand.spec.domain},
+                          {"resource", cand.spec.resource},
+                          {"memory", cand.spec.memory}}});
+    }
+    space.dimensions.push_back(std::move(dim));
+  }
+
+  for (size_t e = 0; e < m; ++e) {
+    const auto &edge = problem.edges[e];
+    auto linkChoices = collectEdgeLinkChoices(target, edge);
+    const bool autoDiscovered = edge.candidateLinkIds.empty();
+
+    ProgramSearchDimension dim;
+    dim.id = "link.edge." + std::to_string(e);
+    dim.scope = "edge." + std::to_string(e);
+    dim.status = "active";
+    dim.reason = "Edge transfer link selection";
+    for (const auto &lid : linkChoices) {
+      std::string cid = lid.empty() ? "auto_or_local" : lid;
+      dim.choices.push_back(
+          {cid, j::Object{{"edge", int64_t(e)},
+                          {"producer", int64_t(edge.producerTask)},
+                          {"consumer", int64_t(edge.consumerTask)},
+                          {"link_id", lid}}});
+    }
+    space.dimensions.push_back(std::move(dim));
+
+    // Local compatibility table coupling (producerTask, consumerTask, edgeLink).
+    ProgramSearchConstraint table;
+    table.dimensions = {edge.producerTask, edge.consumerTask, n + e};
+    for (size_t p = 0; p < problem.taskCandidates[edge.producerTask].size();
+         ++p) {
+      const auto &pMem = problem.taskCandidates[edge.producerTask][p].spec.memory;
+      for (size_t c = 0; c < problem.taskCandidates[edge.consumerTask].size();
+           ++c) {
+        const auto &cMem =
+            problem.taskCandidates[edge.consumerTask][c].spec.memory;
+        for (size_t l = 0; l < linkChoices.size(); ++l) {
+          bool dmaRejected = false;
+          if (linkMatchesEndpoints(target, edge, pMem, cMem, linkChoices[l],
+                                   autoDiscovered, dmaRejected)) {
+            table.allowedTuples.push_back(
+                {int64_t(p), int64_t(c), int64_t(l)});
+          }
+        }
+      }
+    }
+    space.constraints.push_back(std::move(table));
+  }
+
+  if (options.searchChainingPolicy) {
+    ProgramSearchDimension dim;
+    dim.id = "policy.chain_streaming";
+    dim.scope = "policy";
+    dim.status = "active";
+    dim.reason = "Streaming region submission chaining";
+    dim.choices.push_back({"no_chain", j::Object{{"chain_streaming", false}}});
+    dim.choices.push_back({"chain", j::Object{{"chain_streaming", true}}});
+    space.dimensions.push_back(std::move(dim));
+  }
+  return true;
+}
+
+HeterogeneousDomainSearchResult orbit::taskflow::searchHeterogeneousDomainMapping(
+    const StaticConfig &target,
+    const HeterogeneousDomainSearchProblem &problem,
+    const HeterogeneousDomainSearchOptions &options) {
+  HeterogeneousDomainSearchResult out;
+  auto start = std::chrono::steady_clock::now();
+  auto timedOut = [&]() {
+    if (!std::isfinite(options.wallSeconds) || options.wallSeconds <= 0.0)
+      return false;
+    double sec =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+            .count();
+    return sec >= options.wallSeconds;
+  };
+
+  std::string err;
+  if (!validateDomainSearchProblem(target, problem, err)) {
+    out.message = err;
+    return out;
+  }
+
+  const size_t n = problem.taskCandidates.size();
+  const size_t m = problem.edges.size();
+
+  // Precompute spatial-static resource capacities & transitive sharedResources.
+  std::map<std::string, int64_t> spatialCap;
+  std::map<std::string, std::map<std::string, int64_t>> sharedMap;
+  for (const auto &r : target.resources) {
+    if (r.allocationMode == "spatial_static")
+      spatialCap[r.id] = r.capacity;
+    sharedMap[r.id] = r.sharedResources;
+  }
+  auto expandSpatial = [&](const std::map<std::string, int64_t> &demands,
+                           std::map<std::string, int64_t> &delta) {
+    for (const auto &kv : demands) {
+      std::vector<std::pair<std::string, int64_t>> stack{{kv.first, kv.second}};
+      std::set<std::string> visited;
+      while (!stack.empty()) {
+        auto [cur, units] = stack.back();
+        stack.pop_back();
+        if (!visited.insert(cur).second)
+          continue;
+        if (spatialCap.count(cur))
+          delta[cur] += units;
+        auto it = sharedMap.find(cur);
+        if (it != sharedMap.end())
+          for (const auto &sh : it->second)
+            stack.push_back({sh.first, units * sh.second});
+      }
+    }
+  };
+
+  // Pre-index edges by their consumerTask so we can prune as soon as both
+  // endpoints are assigned.
+  std::vector<std::vector<size_t>> edgesClosingAtTask(n);
+  std::vector<std::vector<std::string>> edgeLinkPool(m);
+  for (size_t e = 0; e < m; ++e) {
+    edgesClosingAtTask[problem.edges[e].consumerTask].push_back(e);
+    edgeLinkPool[e] = collectEdgeLinkChoices(target, problem.edges[e]);
+  }
+
+  std::vector<bool> chainingModes;
+  if (options.searchChainingPolicy)
+    chainingModes = {false, true};
+  else
+    chainingModes = {options.allowStreamingChaining};
+
+  std::vector<size_t> chosenTaskIdx(n, 0);
+  std::vector<std::string> chosenEdgeLink(m);
+  std::map<std::string, int64_t> runningSpatial;
+  std::map<std::string, int> activeLinkRefCount;
+  bool hitBudget = false;
+
+  auto canAddSpatial = [&](const std::map<std::string, int64_t> &delta) {
+    for (const auto &kv : delta) {
+      auto it = spatialCap.find(kv.first);
+      if (it != spatialCap.end()) {
+        int64_t cur = runningSpatial.count(kv.first) ? runningSpatial[kv.first]
+                                                     : 0;
+        if (cur + kv.second > it->second)
+          return false;
+      }
+    }
+    return true;
+  };
+  auto applySpatial = [&](const std::map<std::string, int64_t> &delta,
+                          int sign) {
+    for (const auto &kv : delta)
+      runningSpatial[kv.first] += sign * kv.second;
+  };
+
+  auto evaluateComplete = [&]() {
+    for (bool chain : chainingModes) {
+      if (out.evaluatedCount >= options.maxEvaluations || timedOut()) {
+        hitBudget = true;
+        return;
+      }
+      HeterogeneousDomainMappingChoice choice;
+      choice.tasks.reserve(n);
+      for (size_t i = 0; i < n; ++i)
+        choice.tasks.push_back(problem.taskCandidates[i][chosenTaskIdx[i]].spec);
+      choice.edges.reserve(m);
+      for (size_t e = 0; e < m; ++e) {
+        const auto &ec = problem.edges[e];
+        choice.edges.push_back({ec.producerTask, ec.consumerTask,
+                                chosenEdgeLink[e], ec.payloadBytes, ec.dims,
+                                ec.maxStrideBytes, ec.streamTiles});
+      }
+      choice.chainStreamingRegions = chain;
+      choice.hostDomain = problem.hostDomain;
+      choice.submissionLatencyMs = problem.submissionLatencyMs;
+
+      HeterogeneousDomainMappingResult evalRes;
+      std::string evalErr;
+      ++out.evaluatedCount;
+      if (!evaluateHeterogeneousDomainMapping(target, choice, evalRes,
+                                              evalErr)) {
+        ++out.infeasibleCount;
+        continue;
+      }
+      ++out.feasibleCount;
+      bool better = false;
+      if (!out.found) {
+        better = true;
+      } else if (evalRes.makespanMs + 1e-9 < out.bestEvaluation.makespanMs) {
+        better = true;
+      } else if (std::abs(evalRes.makespanMs - out.bestEvaluation.makespanMs) <=
+                 1e-9) {
+        if (evalRes.submissionCount < out.bestEvaluation.submissionCount)
+          better = true;
+        else if (evalRes.submissionCount ==
+                     out.bestEvaluation.submissionCount &&
+                 totalSpatialUsage(evalRes.usedSpatialResources) <
+                     totalSpatialUsage(
+                         out.bestEvaluation.usedSpatialResources))
+          better = true;
+      }
+      if (better) {
+        out.found = true;
+        out.bestChoice = std::move(choice);
+        out.bestEvaluation = std::move(evalRes);
+        out.bestTaskCandidateIds.clear();
+        for (size_t i = 0; i < n; ++i) {
+          const auto &c = problem.taskCandidates[i][chosenTaskIdx[i]];
+          out.bestTaskCandidateIds.push_back(
+              c.candidateId.empty() ? c.spec.domain : c.candidateId);
+        }
+        out.bestEdgeLinkIds = chosenEdgeLink;
+      }
+    }
+  };
+
+  std::function<void(size_t)> dfsEdges = [&](size_t e) {
+    if (hitBudget)
+      return;
+    if (e == m) {
+      evaluateComplete();
+      return;
+    }
+    const auto &ec = problem.edges[e];
+    const auto &pMem =
+        problem.taskCandidates[ec.producerTask][chosenTaskIdx[ec.producerTask]]
+            .spec.memory;
+    const auto &cMem =
+        problem.taskCandidates[ec.consumerTask][chosenTaskIdx[ec.consumerTask]]
+            .spec.memory;
+    const bool autoDiscovered = ec.candidateLinkIds.empty();
+
+    for (const auto &lid : edgeLinkPool[e]) {
+      if (hitBudget)
+        return;
+      bool dmaRejected = false;
+      if (!linkMatchesEndpoints(target, ec, pMem, cMem, lid, autoDiscovered,
+                                dmaRejected)) {
+        if (dmaRejected)
+          ++out.prunedDmaCount;
+        else
+          ++out.prunedEndpointCount;
+        continue;
+      }
+      // Account for active link spatial-static demands (deduplicated per linkId
+      // across edges, matching evaluateHeterogeneousDomainMapping).
+      std::map<std::string, int64_t> linkDelta;
+      std::vector<std::string> resolvedLinks;
+      if (!lid.empty()) {
+        resolvedLinks.push_back(lid);
+      } else if (pMem != cMem) {
+        std::string perr;
+        findMemoryPath(target, pMem, cMem, resolvedLinks, perr);
+      }
+      std::vector<std::string> newlyInstantiated;
+      for (const auto &rl : resolvedLinks) {
+        auto link = programLink(target, rl);
+        if (link && !link->staticResourceDemands.empty() &&
+            activeLinkRefCount[rl] == 0) {
+          expandSpatial(link->staticResourceDemands, linkDelta);
+          newlyInstantiated.push_back(rl);
+        }
+      }
+      if (!canAddSpatial(linkDelta)) {
+        ++out.prunedSpatialCount;
+        continue;
+      }
+      applySpatial(linkDelta, +1);
+      for (const auto &rl : resolvedLinks)
+        activeLinkRefCount[rl] += 1;
+      chosenEdgeLink[e] = lid;
+
+      dfsEdges(e + 1);
+
+      for (const auto &rl : resolvedLinks)
+        activeLinkRefCount[rl] -= 1;
+      applySpatial(linkDelta, -1);
+    }
+  };
+
+  std::function<void(size_t)> dfsTasks = [&](size_t i) {
+    if (hitBudget)
+      return;
+    if (i == n) {
+      dfsEdges(0);
+      return;
+    }
+    for (size_t k = 0; k < problem.taskCandidates[i].size(); ++k) {
+      if (hitBudget)
+        return;
+      const auto &cand = problem.taskCandidates[i][k];
+      std::map<std::string, int64_t> taskDelta;
+      expandSpatial(cand.spec.staticResourceDemands, taskDelta);
+      if (!canAddSpatial(taskDelta)) {
+        ++out.prunedSpatialCount;
+        continue;
+      }
+      applySpatial(taskDelta, +1);
+      chosenTaskIdx[i] = k;
+
+      // Early feasibility check on any edges whose endpoints are both assigned.
+      bool edgesViable = true;
+      for (size_t e : edgesClosingAtTask[i]) {
+        const auto &ec = problem.edges[e];
+        const auto &pMem =
+            problem
+                .taskCandidates[ec.producerTask][chosenTaskIdx[ec.producerTask]]
+                .spec.memory;
+        const auto &cMem = cand.spec.memory;
+        const bool autoDiscovered = ec.candidateLinkIds.empty();
+        bool anyLink = false;
+        bool sawDmaReject = false;
+        for (const auto &lid : edgeLinkPool[e]) {
+          bool dmaRej = false;
+          if (linkMatchesEndpoints(target, ec, pMem, cMem, lid, autoDiscovered,
+                                   dmaRej)) {
+            anyLink = true;
+            break;
+          }
+          if (dmaRej)
+            sawDmaReject = true;
+        }
+        if (!anyLink) {
+          if (sawDmaReject)
+            ++out.prunedDmaCount;
+          else
+            ++out.prunedEndpointCount;
+          edgesViable = false;
+          break;
+        }
+      }
+
+      if (edgesViable)
+        dfsTasks(i + 1);
+
+      applySpatial(taskDelta, -1);
+    }
+  };
+
+  dfsTasks(0);
+  out.exhaustive = !hitBudget;
+  if (!out.found)
+    out.message = hitBudget
+                      ? "no feasible mapping found before search budget limit"
+                      : "no feasible N-domain mapping satisfies hardware "
+                        "constraints";
+  return out;
+}
+
+bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
+    const llvm::json::Value &input, HeterogeneousDomainSearchProblem &problem,
+    std::string &error) {
+  problem = {};
+  auto *obj = input.getAsObject();
+  if (!obj)
+    return fail(error, "problem JSON must be an object");
+  if (auto hd = obj->getString("host_domain"))
+    problem.hostDomain = hd->str();
+  if (auto sub = obj->getNumber("submission_latency_ms")) {
+    if (!std::isfinite(*sub) || *sub < 0.0)
+      return fail(error, "submission_latency_ms must be non-negative finite");
+    problem.submissionLatencyMs = *sub;
+  }
+  auto *tasksArr = obj->getArray("tasks");
+  if (!tasksArr || tasksArr->empty())
+    return fail(error, "tasks must be a non-empty array");
+
+  std::map<std::string, size_t> taskIdToIdx;
+  for (size_t i = 0; i < tasksArr->size(); ++i) {
+    auto *tobj = (*tasksArr)[i].getAsObject();
+    if (!tobj)
+      return fail(error, "task entry must be an object");
+    auto tid = tobj->getString("id");
+    if (!tid || tid->empty())
+      return fail(error, "task entry requires non-empty id");
+    if (!taskIdToIdx.emplace(tid->str(), i).second)
+      return fail(error, "duplicate task id: " + tid->str());
+    auto *cands = tobj->getArray("candidates");
+    if (!cands || cands->empty())
+      return fail(error, "task " + tid->str() + " requires non-empty candidates");
+    std::vector<HeterogeneousDomainTaskCandidate> row;
+    for (const auto &cv : *cands) {
+      auto *cobj = cv.getAsObject();
+      if (!cobj)
+        return fail(error, "candidate must be an object");
+      HeterogeneousDomainTaskCandidate c;
+      if (auto cid = cobj->getString("candidate_id"))
+        c.candidateId = cid->str();
+      c.spec.id = tid->str();
+      auto dom = cobj->getString("domain");
+      auto res = cobj->getString("resource");
+      auto mem = cobj->getString("memory");
+      auto ms = cobj->getNumber("compute_ms");
+      if (!dom || !res || !mem || !ms || !std::isfinite(*ms) || *ms < 0.0)
+        return fail(error, "candidate on task " + tid->str() +
+                               " requires domain, resource, memory, compute_ms");
+      c.spec.domain = dom->str();
+      c.spec.resource = res->str();
+      c.spec.memory = mem->str();
+      c.spec.computeMs = *ms;
+      if (auto *dem = cobj->getObject("static_resource_demands")) {
+        for (const auto &kv : *dem) {
+          auto val = kv.second.getAsInteger();
+          if (!val || *val <= 0)
+            return fail(error, "static_resource_demands values must be > 0");
+          c.spec.staticResourceDemands[kv.first.str()] = *val;
+        }
+      }
+      row.push_back(std::move(c));
+    }
+    problem.taskCandidates.push_back(std::move(row));
+  }
+
+  if (auto *edgesArr = obj->getArray("edges")) {
+    for (const auto &ev : *edgesArr) {
+      auto *eobj = ev.getAsObject();
+      if (!eobj)
+        return fail(error, "edge entry must be an object");
+      HeterogeneousDomainEdgeCandidate e;
+      auto parseEndpoint = [&](const char *key, size_t &outIdx) -> bool {
+        if (auto s = eobj->getString(key)) {
+          auto it = taskIdToIdx.find(s->str());
+          if (it == taskIdToIdx.end())
+            return fail(error, std::string("unknown task id in edge ") + key +
+                                   ": " + s->str());
+          outIdx = it->second;
+          return true;
+        }
+        if (auto idx = eobj->getInteger(key)) {
+          if (*idx < 0 || size_t(*idx) >= problem.taskCandidates.size())
+            return fail(error, std::string("out-of-range task index in edge ") +
+                                   key);
+          outIdx = size_t(*idx);
+          return true;
+        }
+        return fail(error, std::string("edge requires ") + key);
+      };
+      if (!parseEndpoint("producer", e.producerTask) ||
+          !parseEndpoint("consumer", e.consumerTask))
+        return false;
+      if (auto b = eobj->getInteger("payload_bytes"))
+        e.payloadBytes = *b;
+      if (auto d = eobj->getInteger("dims"))
+        e.dims = *d;
+      if (auto st = eobj->getInteger("max_stride_bytes"))
+        e.maxStrideBytes = *st;
+      if (auto tl = eobj->getInteger("stream_tiles"))
+        e.streamTiles = *tl;
+      if (auto *lids = eobj->getArray("candidate_links")) {
+        for (const auto &lv : *lids) {
+          auto s = lv.getAsString();
+          if (!s)
+            return fail(error, "candidate_links entries must be strings");
+          e.candidateLinkIds.push_back(s->str());
+        }
+      }
+      problem.edges.push_back(std::move(e));
+    }
+  }
+  return true;
+}
+
+llvm::json::Value orbit::taskflow::serializeHeterogeneousDomainSearchResult(
+    const StaticConfig &target,
+    const HeterogeneousDomainSearchProblem &problem,
+    const HeterogeneousDomainSearchResult &result) {
+  j::Object root{
+      {"schema", "orbit.heterogeneous-domain-search.v1"},
+      {"found", result.found},
+      {"exhaustive", result.exhaustive},
+      {"stats",
+       j::Object{{"evaluated_count", result.evaluatedCount},
+                 {"feasible_count", result.feasibleCount},
+                 {"infeasible_count", result.infeasibleCount},
+                 {"pruned_spatial_count", result.prunedSpatialCount},
+                 {"pruned_dma_count", result.prunedDmaCount},
+                 {"pruned_endpoint_count", result.prunedEndpointCount}}},
+  };
+  if (!result.message.empty())
+    root["message"] = result.message;
+  if (!result.found)
+    return j::Value(std::move(root));
+
+  std::map<std::string, int64_t> capByRes;
+  for (const auto &r : target.resources)
+    capByRes[r.id] = r.capacity;
+
+  j::Array tasks;
+  for (size_t i = 0; i < result.bestChoice.tasks.size(); ++i) {
+    const auto &t = result.bestChoice.tasks[i];
+    j::Object obj{
+        {"id", t.id},
+        {"candidate_id", i < result.bestTaskCandidateIds.size()
+                             ? result.bestTaskCandidateIds[i]
+                             : t.domain},
+        {"domain", t.domain},
+        {"resource", t.resource},
+        {"memory", t.memory},
+        {"compute_ms", t.computeMs},
+        {"start_ms", i < result.bestEvaluation.taskStartMs.size()
+                         ? result.bestEvaluation.taskStartMs[i]
+                         : 0.0},
+        {"end_ms", i < result.bestEvaluation.taskEndMs.size()
+                       ? result.bestEvaluation.taskEndMs[i]
+                       : 0.0},
+    };
+    tasks.push_back(std::move(obj));
+  }
+
+  j::Array edges;
+  for (size_t e = 0; e < result.bestChoice.edges.size(); ++e) {
+    const auto &ed = result.bestChoice.edges[e];
+    edges.push_back(j::Object{
+        {"producer", result.bestChoice.tasks[ed.producerTask].id},
+        {"consumer", result.bestChoice.tasks[ed.consumerTask].id},
+        {"link_id", ed.linkId.empty() ? "auto_or_local" : ed.linkId},
+        {"payload_bytes", ed.payloadBytes},
+    });
+  }
+
+  j::Array slices;
+  for (const auto &s : result.bestEvaluation.slices) {
+    slices.push_back(j::Object{{"begin_task", int64_t(s.beginTask)},
+                               {"end_task", int64_t(s.endTask)},
+                               {"domain", s.device}});
+  }
+
+  j::Object spatial;
+  for (const auto &kv : result.bestEvaluation.usedSpatialResources) {
+    int64_t cap = capByRes.count(kv.first) ? capByRes[kv.first] : 0;
+    double pct = cap > 0 ? (100.0 * double(kv.second) / double(cap)) : 0.0;
+    spatial[kv.first] = j::Object{
+        {"used", kv.second}, {"capacity", cap}, {"utilization_pct", pct}};
+  }
+
+  root["best_plan"] = j::Object{
+      {"makespan_ms", result.bestEvaluation.makespanMs},
+      {"compute_ms", result.bestEvaluation.computeMs},
+      {"transfer_ms", result.bestEvaluation.transferMs},
+      {"submission_ms", result.bestEvaluation.submissionMs},
+      {"submission_count", result.bestEvaluation.submissionCount},
+      {"chain_streaming_regions", result.bestChoice.chainStreamingRegions},
+      {"tasks", std::move(tasks)},
+      {"edges", std::move(edges)},
+      {"slices", std::move(slices)},
+      {"used_spatial_resources", std::move(spatial)},
+  };
+  return j::Value(std::move(root));
 }

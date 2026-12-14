@@ -124,6 +124,13 @@ static cl::opt<std::string> heterogeneousProgramSearch(
         "heterogeneous-program-assignment",
         cl::desc("Evaluate one assignment from the declared heterogeneous "
                  "search domain without solving"));
+static cl::opt<bool> heterogeneousDomainSearch(
+    "heterogeneous-domain-search",
+    cl::desc("N-domain heterogeneous placement, link, and spatial-static "
+             "budget search from a problem JSON and --target-config"));
+static cl::opt<bool> heterogeneousDomainChainingSearch(
+    "heterogeneous-domain-chaining-search", cl::init(true),
+    cl::desc("Search both chained and unchained streaming accelerator regions"));
 static cl::opt<bool> genericAnalyze("generic-analyze"),
     genericMap("generic-map"), lowerAIR("lower-to-air"),
     nativeInterface("native-interface"), airPassPipeline("air-pass-pipeline"),
@@ -293,6 +300,31 @@ int main(int argc, char **argv) {
     out.clear_error();
     return false;
   };
+  if (heterogeneousDomainSearch) {
+    if (targetConfig.empty())
+      return fatal(
+          "heterogeneous-domain-search requires --target-config=<target.json>");
+    auto targetJson = readJSON(targetConfig);
+    if (!targetJson)
+      return fatal(llvm::toString(targetJson.takeError()));
+    StaticConfig target;
+    if (!parseMemoryArchitecture(*targetJson, target, error))
+      return fatal(error);
+    auto problemJson = llvm::json::parse(text);
+    if (!problemJson)
+      return fatal(llvm::toString(problemJson.takeError()));
+    HeterogeneousDomainSearchProblem problem;
+    if (!parseHeterogeneousDomainSearchProblem(*problemJson, problem, error))
+      return fatal(error);
+    HeterogeneousDomainSearchOptions opts;
+    opts.searchChainingPolicy = heterogeneousDomainChainingSearch;
+    auto searchRes = searchHeterogeneousDomainMapping(target, problem, opts);
+    auto outJson =
+        serializeHeterogeneousDomainSearchResult(target, problem, searchRes);
+    if (!writeJSON(searchOutput, outJson))
+      return fatal(error);
+    return searchRes.found ? 0 : 1;
+  }
   std::string normalizedSourceText, specializedSourceText;
   if (!specializationWitness.empty() && specializeArguments.empty())
     return fatal("specialization-witness requires specialize-arguments");
