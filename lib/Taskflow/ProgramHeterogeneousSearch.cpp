@@ -593,11 +593,29 @@ HeterogeneousDomainSearchResult orbit::taskflow::searchHeterogeneousDomainMappin
   else
     chainingModes = {options.allowStreamingChaining};
 
+  // Sort each task's candidates by ascending computeMs so the solver finds
+  // strong incumbents early, and precompute suffix optimistic compute bounds
+  // for exact branch-and-bound pruning when no streaming overlap can beat
+  // the current best makespan.
+  std::vector<std::vector<size_t>> candOrder(n);
+  std::vector<double> minTaskMs(n, 0.0);
+  for (size_t i = 0; i < n; ++i) {
+    candOrder[i].resize(problem.taskCandidates[i].size());
+    for (size_t k = 0; k < candOrder[i].size(); ++k)
+      candOrder[i][k] = k;
+    std::sort(candOrder[i].begin(), candOrder[i].end(), [&](size_t a, size_t b) {
+      return problem.taskCandidates[i][a].spec.computeMs <
+             problem.taskCandidates[i][b].spec.computeMs;
+    });
+    minTaskMs[i] = problem.taskCandidates[i][candOrder[i][0]].spec.computeMs;
+  }
+
   std::vector<size_t> chosenTaskIdx(n, 0);
   std::vector<std::string> chosenEdgeLink(m);
   std::map<std::string, int64_t> runningSpatial;
   std::map<std::string, int> activeLinkRefCount;
   bool hitBudget = false;
+  double runningMaxTaskMs = 0.0;
 
   auto canAddSpatial = [&](const std::map<std::string, int64_t> &delta) {
     for (const auto &kv : delta) {
@@ -749,10 +767,14 @@ HeterogeneousDomainSearchResult orbit::taskflow::searchHeterogeneousDomainMappin
       dfsEdges(0);
       return;
     }
-    for (size_t k = 0; k < problem.taskCandidates[i].size(); ++k) {
+    for (size_t k : candOrder[i]) {
       if (hitBudget)
         return;
       const auto &cand = problem.taskCandidates[i][k];
+      // Exact optimistic lower bound: makespan >= max individual task computeMs.
+      double nextMaxTask = std::max(runningMaxTaskMs, cand.spec.computeMs);
+      if (out.found && nextMaxTask >= out.bestEvaluation.makespanMs - 1e-9)
+        continue;
       std::map<std::string, int64_t> taskDelta;
       expandSpatial(cand.spec.staticResourceDemands, taskDelta);
       if (!canAddSpatial(taskDelta)) {
@@ -761,6 +783,8 @@ HeterogeneousDomainSearchResult orbit::taskflow::searchHeterogeneousDomainMappin
       }
       applySpatial(taskDelta, +1);
       chosenTaskIdx[i] = k;
+      double prevMaxTask = runningMaxTaskMs;
+      runningMaxTaskMs = nextMaxTask;
 
       // Early feasibility check on any edges whose endpoints are both assigned.
       bool edgesViable = true;
@@ -797,6 +821,7 @@ HeterogeneousDomainSearchResult orbit::taskflow::searchHeterogeneousDomainMappin
       if (edgesViable)
         dfsTasks(i + 1);
 
+      runningMaxTaskMs = prevMaxTask;
       applySpatial(taskDelta, -1);
     }
   };
@@ -839,39 +864,194 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
       return fail(error, "task entry requires non-empty id");
     if (!taskIdToIdx.emplace(tid->str(), i).second)
       return fail(error, "duplicate task id: " + tid->str());
-    auto *cands = tobj->getArray("candidates");
-    if (!cands || cands->empty())
-      return fail(error, "task " + tid->str() + " requires non-empty candidates");
     std::vector<HeterogeneousDomainTaskCandidate> row;
-    for (const auto &cv : *cands) {
-      auto *cobj = cv.getAsObject();
-      if (!cobj)
-        return fail(error, "candidate must be an object");
-      HeterogeneousDomainTaskCandidate c;
-      if (auto cid = cobj->getString("candidate_id"))
-        c.candidateId = cid->str();
-      c.spec.id = tid->str();
-      auto dom = cobj->getString("domain");
-      auto res = cobj->getString("resource");
-      auto mem = cobj->getString("memory");
-      auto ms = cobj->getNumber("compute_ms");
-      if (!dom || !res || !mem || !ms || !std::isfinite(*ms) || *ms < 0.0)
-        return fail(error, "candidate on task " + tid->str() +
-                               " requires domain, resource, memory, compute_ms");
-      c.spec.domain = dom->str();
-      c.spec.resource = res->str();
-      c.spec.memory = mem->str();
-      c.spec.computeMs = *ms;
-      if (auto *dem = cobj->getObject("static_resource_demands")) {
-        for (const auto &kv : *dem) {
-          auto val = kv.second.getAsInteger();
-          if (!val || *val <= 0)
-            return fail(error, "static_resource_demands values must be > 0");
-          c.spec.staticResourceDemands[kv.first.str()] = *val;
+    if (auto *cands = tobj->getArray("candidates")) {
+      for (const auto &cv : *cands) {
+        auto *cobj = cv.getAsObject();
+        if (!cobj)
+          return fail(error, "candidate must be an object");
+        HeterogeneousDomainTaskCandidate c;
+        if (auto cid = cobj->getString("candidate_id"))
+          c.candidateId = cid->str();
+        c.spec.id = tid->str();
+        auto dom = cobj->getString("domain");
+        auto res = cobj->getString("resource");
+        auto mem = cobj->getString("memory");
+        auto ms = cobj->getNumber("compute_ms");
+        if (!dom || !res || !mem || !ms || !std::isfinite(*ms) || *ms < 0.0)
+          return fail(error,
+                      "candidate on task " + tid->str() +
+                          " requires domain, resource, memory, compute_ms");
+        c.spec.domain = dom->str();
+        c.spec.resource = res->str();
+        c.spec.memory = mem->str();
+        c.spec.computeMs = *ms;
+        if (auto *dem = cobj->getObject("static_resource_demands")) {
+          for (const auto &kv : *dem) {
+            auto val = kv.second.getAsInteger();
+            if (!val || *val <= 0)
+              return fail(error, "static_resource_demands values must be > 0");
+            c.spec.staticResourceDemands[kv.first.str()] = *val;
+          }
         }
+        row.push_back(std::move(c));
       }
-      row.push_back(std::move(c));
     }
+
+    // Optional fine-grained AIE-ML 2D core-grid auto-candidate expansion:
+    // Automatically enumerates legal (K_cascade x N_parallel) GEMM topologies
+    // or multi-core vector splits from operator shapes & Roofline hardware
+    // parameters, then prunes strictly Pareto-dominated candidates.
+    if (auto *aieAuto = tobj->getObject("aie_2d_auto")) {
+      auto kind = aieAuto->getString("op_kind");
+      auto res = aieAuto->getString("resource");
+      auto mem = aieAuto->getString("memory");
+      std::string dom = "aie.array";
+      if (auto d = aieAuto->getString("domain"))
+        dom = d->str();
+      if (!kind || !res || !mem)
+        return fail(error, "aie_2d_auto on task " + tid->str() +
+                               " requires op_kind, resource, memory");
+      std::vector<HeterogeneousDomainTaskCandidate> generated;
+      if (*kind == "gemm") {
+        int64_t M = aieAuto->getInteger("M").value_or(1);
+        int64_t K = aieAuto->getInteger("K").value_or(2048);
+        int64_t N = aieAuto->getInteger("N").value_or(2048);
+        int64_t baseM = aieAuto->getInteger("base_m_tile").value_or(32);
+        int64_t baseK = aieAuto->getInteger("base_k_tile").value_or(64);
+        int64_t baseN = aieAuto->getInteger("base_n_tile").value_or(32);
+        int64_t maxRows = aieAuto->getInteger("max_rows").value_or(8);
+        int64_t maxCols = aieAuto->getInteger("max_cols").value_or(38);
+        double coreGflops =
+            aieAuto->getNumber("core_sustained_gflops").value_or(300.0);
+        double plioGBs = aieAuto->getNumber("plio_gbs").value_or(4.8);
+        double ddrGBs = aieAuto->getNumber("ddr_bw_gbs").value_or(40.0);
+        double wgtBytes = aieAuto->getNumber("weight_bytes")
+                              .value_or(double(K) * double(N) * 9.0 / 16.0);
+        std::vector<int64_t> kcList = {1, 2, 4, 8};
+        std::vector<int64_t> npList = {1, 2, 4, 6, 8, 12, 16};
+        if (auto *arr = aieAuto->getArray("k_cascade_choices")) {
+          kcList.clear();
+          for (const auto &v : *arr)
+            if (auto x = v.getAsInteger(); x && *x > 0)
+              kcList.push_back(*x);
+        }
+        if (auto *arr = aieAuto->getArray("n_parallel_choices")) {
+          npList.clear();
+          for (const auto &v : *arr)
+            if (auto x = v.getAsInteger(); x && *x > 0)
+              npList.push_back(*x);
+        }
+        int64_t mEff = ((M + baseM - 1) / baseM) * baseM;
+        for (int64_t kc : kcList) {
+          if (kc > maxRows)
+            continue;
+          int64_t kSuper = kc * baseK;
+          int64_t kEff = ((K + kSuper - 1) / kSuper) * kSuper;
+          for (int64_t np : npList) {
+            if (np > maxCols)
+              continue;
+            int64_t nBlock = np * baseN;
+            int64_t nEff = ((N + nBlock - 1) / nBlock) * nBlock;
+            int64_t cores = kc * np;
+            // PLIO accounting: kc*np weight streams + 2*kc (act+cfg) + np out.
+            int64_t plios = kc * np + 2 * kc + np;
+            double flops = 2.0 * double(mEff) * double(kEff) * double(nEff);
+            double tCompute = flops / (double(cores) * coreGflops * 1e6);
+            double tPlio = (double(kEff) * double(nEff) * 2.0) /
+                           (double(cores) * plioGBs * 1e6);
+            double tDdr = wgtBytes / (ddrGBs * 1e6);
+            // Cascade reduction & tile drain overhead (~0.002 ms per K-stage).
+            double tOverhead = 0.002 * double(kc);
+            double ms = std::max({tCompute, tPlio, tDdr}) + tOverhead;
+
+            HeterogeneousDomainTaskCandidate c;
+            c.candidateId = tid->str() + "_aie_" + std::to_string(kc) + "x" +
+                            std::to_string(np) + "_" + std::to_string(cores) +
+                            "c";
+            c.spec.id = tid->str();
+            c.spec.domain = dom;
+            c.spec.resource = res->str();
+            c.spec.memory = mem->str();
+            c.spec.computeMs = ms;
+            c.spec.staticResourceDemands = {{"aie_ml_cores", cores},
+                                            {"aie_plio_ports", plios}};
+            generated.push_back(std::move(c));
+          }
+        }
+      } else if (*kind == "vector") {
+        double singleCoreMs =
+            aieAuto->getNumber("single_core_ms").value_or(0.5);
+        int64_t payloadBytes = aieAuto->getInteger("payload_bytes").value_or(0);
+        double memtileGBs = aieAuto->getNumber("memtile_bw_gbs").value_or(38.4);
+        int64_t maxUnits = aieAuto->getInteger("max_parallel_units").value_or(32);
+        std::vector<int64_t> coreChoices = {1, 2, 4, 8, 12, 16, 24, 32};
+        if (auto *arr = aieAuto->getArray("core_choices")) {
+          coreChoices.clear();
+          for (const auto &v : *arr)
+            if (auto x = v.getAsInteger(); x && *x > 0)
+              coreChoices.push_back(*x);
+        }
+        for (int64_t cores : coreChoices) {
+          if (cores > maxUnits)
+            continue;
+          double tComp = singleCoreMs / double(cores);
+          double tMem = (payloadBytes > 0 && memtileGBs > 0.0)
+                            ? (double(payloadBytes) / (memtileGBs * 1e6))
+                            : 0.0;
+          double tSync = 0.001 * std::log2(double(cores) + 1.0);
+          HeterogeneousDomainTaskCandidate c;
+          c.candidateId = tid->str() + "_aie_" + std::to_string(cores) + "c";
+          c.spec.id = tid->str();
+          c.spec.domain = dom;
+          c.spec.resource = res->str();
+          c.spec.memory = mem->str();
+          c.spec.computeMs = std::max(tComp, tMem) + tSync;
+          // Pure AIE-ML compute connected via MemTile: 0 PLIO, 0 PL LUT!
+          c.spec.staticResourceDemands = {{"aie_ml_cores", cores}};
+          generated.push_back(std::move(c));
+        }
+      } else {
+        return fail(error, "unknown aie_2d_auto op_kind: " + kind->str());
+      }
+
+      // Exact Pareto-dominance pruning on generated AIE candidates:
+      // discard candidate A if another candidate B has <= computeMs and <=
+      // demand on every spatial_static resource (with at least one strict <).
+      auto dominates = [](const HeterogeneousDomainTaskCandidate &b,
+                          const HeterogeneousDomainTaskCandidate &a) {
+        if (b.spec.computeMs > a.spec.computeMs + 1e-9)
+          return false;
+        bool strict = b.spec.computeMs + 1e-9 < a.spec.computeMs;
+        for (const auto &kv : b.spec.staticResourceDemands) {
+          auto it = a.spec.staticResourceDemands.find(kv.first);
+          int64_t aVal = (it == a.spec.staticResourceDemands.end()) ? 0 : it->second;
+          if (kv.second > aVal)
+            return false;
+          if (kv.second < aVal)
+            strict = true;
+        }
+        for (const auto &kv : a.spec.staticResourceDemands) {
+          if (!b.spec.staticResourceDemands.count(kv.first) && kv.second > 0)
+            strict = true;
+        }
+        return strict;
+      };
+      for (size_t gi = 0; gi < generated.size(); ++gi) {
+        bool domByOther = false;
+        for (size_t gj = 0; gj < generated.size(); ++gj) {
+          if (gi != gj && dominates(generated[gj], generated[gi])) {
+            domByOther = true;
+            break;
+          }
+        }
+        if (!domByOther)
+          row.push_back(std::move(generated[gi]));
+      }
+    }
+
+    if (row.empty())
+      return fail(error, "task " + tid->str() + " has no candidates");
     problem.taskCandidates.push_back(std::move(row));
   }
 

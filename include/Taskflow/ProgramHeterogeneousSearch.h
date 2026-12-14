@@ -71,7 +71,7 @@ struct HeterogeneousDomainSearchProblem {
 struct HeterogeneousDomainSearchOptions {
   bool allowStreamingChaining = true;
   bool searchChainingPolicy = false;
-  int64_t maxEvaluations = 16384;
+  int64_t maxEvaluations = 262144;
   double wallSeconds = 60.0;
 };
 
