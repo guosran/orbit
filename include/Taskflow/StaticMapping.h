@@ -52,6 +52,8 @@ struct StaticMemory {
   // Off-chip channel contention model (e.g., 4-channel LPDDR4 on VEK280):
   int64_t physicalChannels = 0;
   double contentionPenaltyPerExtraPort = 0.0;
+  // Physical Vitis/platform SP channel tags for round-robin AXI binding (e.g. ["LPDDR"] or ["DDR[0]","DDR[1]"]).
+  std::vector<std::string> spTags;
   // Optional per-accessor direct access latency in cycles (e.g., local L1 = 0,
   // N/S/E/W neighbor shared L1 = 1, adjacent-column MemTile = 2).
   std::map<std::string, double> accessorLatencyCycles;

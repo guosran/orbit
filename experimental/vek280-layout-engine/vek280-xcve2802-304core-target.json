@@ -43,6 +43,7 @@
       "capacity_bytes": 8589934592,
       "alignment_bytes": 64,
       "physical_channels": 4,
+      "sp_tags": ["LPDDR"],
       "bandwidth_bytes_per_ms": 40000000.0,
       "contention_penalty_per_extra_port": 0.06,
       "accessible_devices": ["ps.arm"],

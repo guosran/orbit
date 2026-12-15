@@ -1026,12 +1026,28 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
             if (auto x = v.getAsInteger(); x && *x > 0)
               fanoutList.push_back(*x);
         }
-        int64_t mTiles = (M + baseM - 1) / baseM;
+        std::vector<int64_t> mTileChoices;
+        if (auto *arr = aieAuto->getArray("m_tile_choices")) {
+          for (const auto &v : *arr)
+            if (auto x = v.getAsInteger(); x && *x > 0)
+              mTileChoices.push_back(*x);
+        }
+        if (mTileChoices.empty()) {
+          if (M <= 4 && !aieAuto->getInteger("base_m_tile")) {
+            mTileChoices = {4, 32};
+          } else if (M <= 4 && baseM == 32) {
+            mTileChoices = {4, 32};
+          } else {
+            mTileChoices = {baseM};
+          }
+        }
+        for (int64_t curBaseM : mTileChoices) {
+        int64_t mTiles = (M + curBaseM - 1) / curBaseM;
         for (int64_t pm : pmList) {
           // Weight broadcast along M-rows is only useful when M has >= pm tiles.
           if (pm > 1 && mTiles < pm)
             continue;
-          int64_t mEff = ((mTiles + pm - 1) / pm) * pm * baseM;
+          int64_t mEff = ((mTiles + pm - 1) / pm) * pm * curBaseM;
           for (int64_t kc : kcList) {
             if (kc > maxRows)
               continue;
@@ -1087,8 +1103,11 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
                     std::max(8.0, ddrGBs * (0.45 + 0.55 * portScale) * contention);
                 double tDdr = wgtBytes / (effDdrGBs * 1e6);
                 // Cascade drain + MemTile fanout + XRT PL launch + dual-grid output concat:
-                double tOverhead = 0.002 * double(kc) +
-                                   (fanout > 1 ? 0.004 * double(fanout) : 0.0);
+                // M=4 GEMV drains 8x fewer cascade/output beats and eliminates M=32 zero-pad stalls.
+                double mPadRatio = double(curBaseM) / 32.0;
+                double tOverhead = 0.002 * double(kc) * mPadRatio +
+                                   (fanout > 1 ? 0.004 * double(fanout) : 0.0) +
+                                   ((M <= 4 && curBaseM > 4) ? 0.035 * double(curBaseM - M) / 31.0 : 0.0);
                 int64_t numSubGrids = (wgtAxiPorts > ddrChannels) ? 2 : 1;
                 double tLaunch = launchBaseMs * double(numSubGrids) +
                                  (numSubGrids > 1 ? 0.018 : 0.0);
@@ -1098,7 +1117,8 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
                 c.candidateId = tid->str() + "_aie_pm" + std::to_string(pm) +
                                 "_" + std::to_string(kc) + "x" +
                                 std::to_string(np) + "_f" +
-                                std::to_string(fanout) + "_" +
+                                std::to_string(fanout) +
+                                (curBaseM == 4 ? "_m4_" : "_") +
                                 std::to_string(cores) + "c";
                 c.spec.id = tid->str();
                 c.spec.domain = dom;
@@ -1114,6 +1134,7 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
             }
           }
         }
+        } // end for (int64_t curBaseM : mTileChoices)
       } else if (*kind == "vector") {
         double singleCoreMs =
             aieAuto->getNumber("single_core_ms").value_or(0.5);

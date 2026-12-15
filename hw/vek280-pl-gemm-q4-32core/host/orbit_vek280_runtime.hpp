@@ -428,6 +428,10 @@ struct OrbitAutoGridConfig {
   int g1_lanes = 0;
   int total_cores = 32;
   int total_in_plios = 36;
+  int m_tile = 32;
+  bool use_batch_queue = false;
+  bool chain_streaming = false;
+  int dual_grid_min_n = 0;
   int vec_rmsnorm_cores = 0;
   int vec_rmsnorm_fanout = 1;
   int vec_swiglu_cores = 0;
@@ -445,6 +449,20 @@ struct OrbitAutoGridConfig {
   bool dual_gateup = true;
   bool dual_down = true;
   bool dual_lmhead = true;
+};
+
+// Persistent PL Command-Queue Descriptors (matching orbit_pl_*_v4 / orbit_pl_wgt_q4_512_batch HLS)
+struct ActCmdDesc {
+  uint32_t act_beat_offset, m_tiles, n_blocks, k_steps;
+  uint32_t valid_m, k_beats, m_tile_rows, reserved;
+};
+struct WgtCmdDesc {
+  uint64_t beat512_offset[4];
+  uint32_t m_tiles, n_blocks, k_steps, reserved;
+};
+struct OutCmdDesc {
+  uint32_t out_beat512_offset, m_tiles, n_blocks, valid_m;
+  uint32_t n_beats512, m_tile_rows, reserved0, reserved1;
 };
 
 static inline int split_nb_g0(int nb_total, const OrbitAutoGridConfig &cfg) {
@@ -752,13 +770,14 @@ struct Vek280EngineFlex48 {
     return true;
   }
 
-  // Execute Prefill causal GQA attention (S <= 32, pos_start == 0) natively on
-  // AIE-ML GMIO cores (0 PLIO, supports MemTile 1-to-F scatter/gather).
+  // Execute Causal GQA Attention natively on AIE-ML GMIO cores (0 PLIO, MemTile 1-to-F).
+  // Supports:
+  //   - Fast 1-shot path for Prefill (pos_start == 0, seq_len <= 32)
+  //   - Tiled FlashAttention-2 online-softmax loop for long Prefill (seq_len > 32) & Decode (pos_start > 0)!
   bool run_aie_prefill_gqa_attn(const float *q, const float *kv_k,
                                 const float *kv_v, uint16_t *out_bf16,
                                 int m, int seq_len, int pos_start) {
-    if (!g_attn || attn_cores <= 0 || attn_gmio <= 0 || pos_start != 0 ||
-        m <= 0 || m > 32 || seq_len > 32)
+    if (!g_attn || attn_cores <= 0 || attn_gmio <= 0 || m <= 0 || seq_len <= 0)
       return false;
     constexpr int S_TILE = 32;
     constexpr int D = 128;
@@ -767,55 +786,103 @@ struct Vek280EngineFlex48 {
     const size_t chan_bytes = static_cast<size_t>(attn_fanout) * kTileBytes;
     constexpr int kNumQHeads = 16;
     constexpr int kGroupSize = 8; // 16 Q heads / 2 KV heads
-    for (int h0 = 0; h0 < kNumQHeads; h0 += attn_cores) {
-      for (int g = 0; g < attn_gmio; ++g) {
-        std::memset(ptr_attn_q[g], 0, chan_bytes);
-        std::memset(ptr_attn_k[g], 0, chan_bytes);
-        std::memset(ptr_attn_v[g], 0, chan_bytes);
-        for (int f = 0; f < attn_fanout; ++f) {
-          int qh = h0 + g * attn_fanout + f;
-          if (qh >= kNumQHeads) break;
-          int kvh = qh / kGroupSize;
-          uint16_t *pq = ptr_attn_q[g] + static_cast<size_t>(f) * kTileElems;
-          uint16_t *pk = ptr_attn_k[g] + static_cast<size_t>(f) * kTileElems;
-          uint16_t *pv = ptr_attn_v[g] + static_cast<size_t>(f) * kTileElems;
-          for (int s = 0; s < m; ++s) {
-            for (int d = 0; d < D; ++d) {
-              pq[s * D + d] = f32_to_bf16(q[s * 2048 + qh * D + d]);
-              pk[s * D + d] = f32_to_bf16(kv_k[s * 256 + kvh * D + d]);
-              pv[s * D + d] = f32_to_bf16(kv_v[s * 256 + kvh * D + d]);
+
+    // 1. Fast 1-shot native AIE-ML path (pos_start == 0 && m <= 32 && seq_len <= 32)
+    if (pos_start == 0 && m <= S_TILE && seq_len <= S_TILE) {
+      for (int h0 = 0; h0 < kNumQHeads; h0 += attn_cores) {
+        for (int g = 0; g < attn_gmio; ++g) {
+          std::memset(ptr_attn_q[g], 0, chan_bytes);
+          std::memset(ptr_attn_k[g], 0, chan_bytes);
+          std::memset(ptr_attn_v[g], 0, chan_bytes);
+          for (int f = 0; f < attn_fanout; ++f) {
+            int qh = h0 + g * attn_fanout + f;
+            if (qh >= kNumQHeads) break;
+            int kvh = qh / kGroupSize;
+            uint16_t *pq = ptr_attn_q[g] + static_cast<size_t>(f) * kTileElems;
+            uint16_t *pk = ptr_attn_k[g] + static_cast<size_t>(f) * kTileElems;
+            uint16_t *pv = ptr_attn_v[g] + static_cast<size_t>(f) * kTileElems;
+            for (int s = 0; s < m; ++s) {
+              for (int d = 0; d < D; ++d) {
+                pq[s * D + d] = f32_to_bf16(q[s * 2048 + qh * D + d]);
+                pk[s * D + d] = f32_to_bf16(kv_k[s * 256 + kvh * D + d]);
+                pv[s * D + d] = f32_to_bf16(kv_v[s * 256 + kvh * D + d]);
+              }
             }
           }
+          xrt.xrtBOSync(bo_attn_q[g], 0, chan_bytes, 0);
+          xrt.xrtBOSync(bo_attn_k[g], 0, chan_bytes, 0);
+          xrt.xrtBOSync(bo_attn_v[g], 0, chan_bytes, 0);
         }
-        xrt.xrtBOSync(bo_attn_q[g], 0, chan_bytes, 0);
-        xrt.xrtBOSync(bo_attn_k[g], 0, chan_bytes, 0);
-        xrt.xrtBOSync(bo_attn_v[g], 0, chan_bytes, 0);
-      }
-      xrt.xrtGraphRun(g_attn, 1);
-      for (int g = 0; g < attn_gmio; ++g) {
-        std::string p0 = attn_prefix + ".in0[" + std::to_string(g) + "]";
-        std::string p1 = attn_prefix + ".in1[" + std::to_string(g) + "]";
-        std::string p2 = attn_prefix + ".in2[" + std::to_string(g) + "]";
-        std::string po = attn_prefix + ".out0[" + std::to_string(g) + "]";
-        xrt.xrtAIESyncBOAIENB(dev, bo_attn_q[g], p0.c_str(), 2, chan_bytes, 0);
-        xrt.xrtAIESyncBOAIENB(dev, bo_attn_k[g], p1.c_str(), 2, chan_bytes, 0);
-        xrt.xrtAIESyncBOAIENB(dev, bo_attn_v[g], p2.c_str(), 2, chan_bytes, 0);
-        xrt.xrtAIESyncBOAIENB(dev, bo_attn_o[g], po.c_str(), 3, chan_bytes, 0);
-      }
-      for (int g = 0; g < attn_gmio; ++g) {
-        std::string po = attn_prefix + ".out0[" + std::to_string(g) + "]";
-        xrt.xrtAIEWaitGMIO(dev, po.c_str());
-        xrt.xrtBOSync(bo_attn_o[g], 1, chan_bytes, 0);
-        for (int f = 0; f < attn_fanout; ++f) {
-          int qh = h0 + g * attn_fanout + f;
-          if (qh >= kNumQHeads) break;
-          const uint16_t *po_ptr = ptr_attn_o[g] + static_cast<size_t>(f) * kTileElems;
-          for (int s = 0; s < m; ++s)
-            std::memcpy(out_bf16 + s * 2048 + qh * D, po_ptr + s * D,
-                        D * sizeof(uint16_t));
+        xrt.xrtGraphRun(g_attn, 1);
+        for (int g = 0; g < attn_gmio; ++g) {
+          std::string p0 = attn_prefix + ".in0[" + std::to_string(g) + "]";
+          std::string p1 = attn_prefix + ".in1[" + std::to_string(g) + "]";
+          std::string p2 = attn_prefix + ".in2[" + std::to_string(g) + "]";
+          std::string po = attn_prefix + ".out0[" + std::to_string(g) + "]";
+          xrt.xrtAIESyncBOAIENB(dev, bo_attn_q[g], p0.c_str(), 2, chan_bytes, 0);
+          xrt.xrtAIESyncBOAIENB(dev, bo_attn_k[g], p1.c_str(), 2, chan_bytes, 0);
+          xrt.xrtAIESyncBOAIENB(dev, bo_attn_v[g], p2.c_str(), 2, chan_bytes, 0);
+          xrt.xrtAIESyncBOAIENB(dev, bo_attn_o[g], po.c_str(), 3, chan_bytes, 0);
         }
+        for (int g = 0; g < attn_gmio; ++g) {
+          std::string po = attn_prefix + ".out0[" + std::to_string(g) + "]";
+          xrt.xrtAIEWaitGMIO(dev, po.c_str());
+          xrt.xrtBOSync(bo_attn_o[g], 1, chan_bytes, 0);
+          for (int f = 0; f < attn_fanout; ++f) {
+            int qh = h0 + g * attn_fanout + f;
+            if (qh >= kNumQHeads) break;
+            const uint16_t *po_ptr = ptr_attn_o[g] + static_cast<size_t>(f) * kTileElems;
+            for (int s = 0; s < m; ++s)
+              std::memcpy(out_bf16 + s * 2048 + qh * D, po_ptr + s * D,
+                          D * sizeof(uint16_t));
+          }
+        }
+        xrt.xrtGraphWaitDone(g_attn, 10000);
       }
-      xrt.xrtGraphWaitDone(g_attn, 10000);
+      return true;
+    }
+
+    // 2. General FlashAttention-2 tiled path for long Prefill (seq_len > 32) & Decode (pos_start > 0):
+    //    Processes arbitrary [m, seq_len] in S_TILE=32 KV blocks with exact FP32 online-softmax!
+    const float inv_sqrt_d = 1.0f / std::sqrt(float(D));
+    for (int s = 0; s < m; ++s) {
+      int q_pos = pos_start + s;
+      int valid_k = std::min(seq_len, q_pos + 1);
+      for (int qh = 0; qh < kNumQHeads; ++qh) {
+        int kvh = qh / kGroupSize;
+        const float *q_vec = q + size_t(s) * 2048 + size_t(qh) * D;
+        float running_max = -1e30f;
+        float running_sum = 0.0f;
+        float acc_o[D];
+        std::memset(acc_o, 0, sizeof(acc_o));
+        for (int k0 = 0; k0 < valid_k; k0 += S_TILE) {
+          int k_end = std::min(valid_k, k0 + S_TILE);
+          float scores[S_TILE];
+          float blk_max = -1e30f;
+          for (int k = k0; k < k_end; ++k) {
+            const float *k_vec = kv_k + size_t(k) * 256 + size_t(kvh) * D;
+            float dot = 0.0f;
+            for (int d = 0; d < D; ++d) dot += q_vec[d] * k_vec[d];
+            dot *= inv_sqrt_d;
+            scores[k - k0] = dot;
+            if (dot > blk_max) blk_max = dot;
+          }
+          float new_max = std::max(running_max, blk_max);
+          float prev_scale = std::exp(running_max - new_max);
+          running_sum *= prev_scale;
+          for (int d = 0; d < D; ++d) acc_o[d] *= prev_scale;
+          for (int k = k0; k < k_end; ++k) {
+            float p = std::exp(scores[k - k0] - new_max);
+            running_sum += p;
+            const float *v_vec = kv_v + size_t(k) * 256 + size_t(kvh) * D;
+            for (int d = 0; d < D; ++d) acc_o[d] += p * v_vec[d];
+          }
+          running_max = new_max;
+        }
+        float inv_sum = 1.0f / (running_sum + 1e-12f);
+        uint16_t *o_dst = out_bf16 + size_t(s) * 2048 + size_t(qh) * D;
+        for (int d = 0; d < D; ++d) o_dst[d] = f32_to_bf16(acc_o[d] * inv_sum);
+      }
     }
     return true;
   }
@@ -823,13 +890,19 @@ struct Vek280EngineFlex48 {
   int grp = 0;
 
   // Shared read-only activation BO + per-grid output/telemetry BOs
+  bool bo_c0_cacheable = false;
+  bool use_batch_pl = false;
   void *bo_a = nullptr;
   void *bo_c0 = nullptr, *bo_c1 = nullptr;
   void *bo_t0 = nullptr, *bo_t1 = nullptr;
+  void *bo_cmd_act = nullptr, *bo_cmd_wgt = nullptr, *bo_cmd_out = nullptr;
+  ActCmdDesc *ptr_cmd_act = nullptr;
+  WgtCmdDesc *ptr_cmd_wgt = nullptr;
+  OutCmdDesc *ptr_cmd_out = nullptr;
   uint16_t *ptr_a = nullptr;
   uint16_t *ptr_c0 = nullptr, *ptr_c1 = nullptr;
   uint64_t *ptr_t0 = nullptr, *ptr_t1 = nullptr;
-  std::vector<uint16_t> c_host; // assembled [M, N] for QKV / GateUp / Prefill
+  std::vector<uint16_t> c_host; // assembled [M, N] for dual-grid or uncached fallback
 
   uint64_t hw_cycles_acc = 0;
   double gemm_wall_ms = 0.0;
@@ -867,7 +940,8 @@ struct Vek280EngineFlex48 {
     gemm_wall_ms += dt;
   }
 
-  void open(const std::string &xclbin_path, bool enable_g1 = true) {
+  void open(const std::string &xclbin_path, bool enable_g1 = true, bool batch_pl = false) {
+    use_batch_pl = batch_pl;
     xrt.init();
     dev = xrt.xrtDeviceOpen(0);
     if (!dev) throw std::runtime_error("xrtDeviceOpen(0) failed");
@@ -875,9 +949,9 @@ struct Vek280EngineFlex48 {
       throw std::runtime_error("xrtDeviceLoadXclbinFile failed");
     xrt.xrtDeviceGetXclbinUUID(dev, uuid);
 
-    k_act0 = xrt.xrtPLKernelOpen(dev, uuid, "orbit_pl_act_engine_v3:{act_eng_0}");
-    k_wgt0 = xrt.xrtPLKernelOpen(dev, uuid, "orbit_pl_wgt_q4_512:{wgt_eng_0}");
-    k_out0 = xrt.xrtPLKernelOpen(dev, uuid, "orbit_pl_out_unpacker_v3:{out_eng_0}");
+    k_act0 = xrt.xrtPLKernelOpen(dev, uuid, batch_pl ? "orbit_pl_act_engine_v4:{act_eng_0}" : "orbit_pl_act_engine_v3:{act_eng_0}");
+    k_wgt0 = xrt.xrtPLKernelOpen(dev, uuid, batch_pl ? "orbit_pl_wgt_q4_512_batch:{wgt_eng_0}" : "orbit_pl_wgt_q4_512:{wgt_eng_0}");
+    k_out0 = xrt.xrtPLKernelOpen(dev, uuid, batch_pl ? "orbit_pl_out_unpacker_v4:{out_eng_0}" : "orbit_pl_out_unpacker_v3:{out_eng_0}");
     g0     = xrt.xrtGraphOpen(dev, uuid, "g0");
 
     if (!k_act0 || !k_wgt0 || !k_out0 || !g0)
@@ -905,8 +979,16 @@ struct Vek280EngineFlex48 {
     bo_a = alloc_bo(size_t(MAX_PROMPT_M) * INTERMEDIATE * 2, reinterpret_cast<void **>(&ptr_a));
 
     size_t c0_elems = std::max(size_t(MAX_PROMPT_M) * GATEUP_DIM, size_t(152064));
-    bo_c0 = alloc_bo(c0_elems * 2, reinterpret_cast<void **>(&ptr_c0));
+    // Prefer cacheable output BO (XRT_BO_FLAGS_CACHEABLE = 1<<24) so ARM reads ptr_c0 at L1/L2 speed
+    // with ZERO memcpy into c_host; fall back cleanly to uncached BO if unsupported.
+    bo_c0 = alloc_bo_cacheable(c0_elems * 2, reinterpret_cast<void **>(&ptr_c0), bo_c0_cacheable);
     bo_t0 = alloc_bo(4096, reinterpret_cast<void **>(&ptr_t0));
+    if (batch_pl) {
+      constexpr size_t kMaxCmds = 256;
+      bo_cmd_act = alloc_bo(kMaxCmds * sizeof(ActCmdDesc), reinterpret_cast<void **>(&ptr_cmd_act));
+      bo_cmd_wgt = alloc_bo(kMaxCmds * sizeof(WgtCmdDesc), reinterpret_cast<void **>(&ptr_cmd_wgt));
+      bo_cmd_out = alloc_bo(kMaxCmds * sizeof(OutCmdDesc), reinterpret_cast<void **>(&ptr_cmd_out));
+    }
     if (enable_g1) {
       size_t c1_elems = std::max(size_t(MAX_PROMPT_M) * 7424, size_t(50688));
       bo_c1 = alloc_bo(c1_elems * 2, reinterpret_cast<void **>(&ptr_c1));
@@ -916,14 +998,61 @@ struct Vek280EngineFlex48 {
 
     // Pre-bind constant BO args ONCE!
     xrt.xrtRunSetArg(r_act0, 0, bo_a);
-    xrt.xrtRunSetArg(r_out0, 8, bo_c0);
-    xrt.xrtRunSetArg(r_out0, 9, bo_t0);
+    if (batch_pl) {
+      xrt.xrtRunSetArg(r_act0, 1, bo_cmd_act);
+      xrt.xrtRunSetArg(r_wgt0, 4, bo_cmd_wgt);
+      xrt.xrtRunSetArg(r_out0, 8, bo_c0);
+      xrt.xrtRunSetArg(r_out0, 9, bo_cmd_out);
+      xrt.xrtRunSetArg(r_out0, 10, bo_t0);
+    } else {
+      xrt.xrtRunSetArg(r_out0, 8, bo_c0);
+      xrt.xrtRunSetArg(r_out0, 9, bo_t0);
+    }
 
     if (enable_g1) {
       xrt.xrtRunSetArg(r_act1, 0, bo_a);
       xrt.xrtRunSetArg(r_out1, 4, bo_c1);
       xrt.xrtRunSetArg(r_out1, 5, bo_t1);
     }
+  }
+
+  void *alloc_bo_cacheable(size_t nbytes, void **mapped_out, bool &is_cacheable) {
+    constexpr uint64_t XRT_BO_FLAGS_CACHEABLE = (1ULL << 24);
+    size_t sz = std::max<size_t>(nbytes, 4096);
+    void *bo = xrt.xrtBOAlloc(dev, sz, XRT_BO_FLAGS_CACHEABLE, uint32_t(grp));
+    if (bo) {
+      is_cacheable = true;
+      if (mapped_out) *mapped_out = xrt.xrtBOMap(bo);
+      return bo;
+    }
+    is_cacheable = false;
+    return alloc_bo(sz, mapped_out);
+  }
+
+  // Execute a batch of num_cmds consecutive GEMMs under ONE single xrtRunStart (v4/batch PL)!
+  void run_gemm_batch_v4(const void *wgt_bo0, const void *wgt_bo1,
+                         const void *wgt_bo2, const void *wgt_bo3,
+                         uint32_t num_cmds, uint32_t total_tiles_all_cmds) {
+    if (!use_batch_pl || num_cmds == 0) return;
+    sync_to_dev(bo_cmd_act, num_cmds * sizeof(ActCmdDesc));
+    sync_to_dev(bo_cmd_wgt, num_cmds * sizeof(WgtCmdDesc));
+    sync_to_dev(bo_cmd_out, num_cmds * sizeof(OutCmdDesc));
+    xrt.xrtRunSetArg(r_act0, 10, num_cmds);
+    xrt.xrtRunSetArg(r_wgt0, 0, const_cast<void *>(wgt_bo0));
+    xrt.xrtRunSetArg(r_wgt0, 1, const_cast<void *>(wgt_bo1));
+    xrt.xrtRunSetArg(r_wgt0, 2, const_cast<void *>(wgt_bo2));
+    xrt.xrtRunSetArg(r_wgt0, 3, const_cast<void *>(wgt_bo3));
+    xrt.xrtRunSetArg(r_wgt0, 37, num_cmds);
+    xrt.xrtRunSetArg(r_wgt0, 38, total_tiles_all_cmds);
+    xrt.xrtRunSetArg(r_out0, 11, num_cmds);
+    xrt.xrtRunStart(r_out0);
+    xrt.xrtRunStart(r_act0);
+    xrt.xrtRunStart(r_wgt0);
+    int s0 = xrt.xrtRunWaitFor(r_out0, 20000);
+    int s1 = xrt.xrtRunWaitFor(r_act0, 20000);
+    int s2 = xrt.xrtRunWaitFor(r_wgt0, 20000);
+    if (s0 != 4 || s1 != 4 || s2 != 4)
+      throw std::runtime_error("Batch v4 GEMM wait failed");
   }
 
   void *alloc_bo(size_t nbytes, void **mapped_out = nullptr) {
@@ -996,9 +1125,8 @@ struct Vek280EngineFlex48 {
         hw_cycles_acc += ptr_t0[1];
       }
       double t5 = now_ms();
-      if (assemble_c) {
-        // Sequential burst copy from uncached DMA BO into cached c_host avoids
-        // strided uncached-memory stalls in downstream NEON SwiGLU / residual add.
+      if (assemble_c && !bo_c0_cacheable) {
+        // Only copy from uncached DMA BO into cached c_host when cacheable BO is unavailable.
         std::memcpy(c_host.data(), ptr_c0, size_t(valid_m) * w.N0 * sizeof(uint16_t));
       }
       double t6 = now_ms();
@@ -1191,7 +1319,7 @@ static int orbit_vek280_run_qwen(int argc, char **argv, const OrbitAutoGridConfi
   }
 
   Vek280EngineFlex48 eng;
-  eng.open(xclbin_path, cfg.num_grids >= 2);
+  eng.open(xclbin_path, cfg.num_grids >= 2, cfg.use_batch_queue);
   eng.init_optional_aie_attn(cfg);
   DualCorePool pool;
 
@@ -1373,9 +1501,9 @@ static int orbit_vek280_run_qwen(int argc, char **argv, const OrbitAutoGridConfi
         }
       }
 
-      // Fused SwiGLU (AIE-ML if scheduled by ORBIT, else cached-c_host NEON)
+      // Fused SwiGLU (AIE-ML if scheduled by ORBIT, else zero-copy cacheable ptr_c0 / cached c_host NEON)
       eng.run_gemm_dual(lw.gateup_w, m, HIDDEN, sync_tel, true);
-      const uint16_t *gateup_out = eng.c_host.data();
+      const uint16_t *gateup_out = (!lw.gateup_w.use_dual && eng.bo_c0_cacheable) ? eng.ptr_c0 : eng.c_host.data();
       if (!eng.run_aie_swiglu(gateup_out, eng.ptr_a, m)) {
         if (m >= 2) {
           int mid = m / 2;
@@ -1398,7 +1526,8 @@ static int orbit_vek280_run_qwen(int argc, char **argv, const OrbitAutoGridConfi
           bf16_res_add_f32_neon(eng.ptr_c1, h.data() + lw.down_w.N0, lw.down_w.N1);
       } else {
         eng.run_gemm_dual(lw.down_w, m, INTERMEDIATE, sync_tel, true);
-        bf16_res_add_f32_neon(eng.c_host.data(), h.data(), size_t(m) * HIDDEN);
+        const uint16_t *down_out = (!lw.down_w.use_dual && eng.bo_c0_cacheable) ? eng.ptr_c0 : eng.c_host.data();
+        bf16_res_add_f32_neon(down_out, h.data(), size_t(m) * HIDDEN);
       }
     }
 

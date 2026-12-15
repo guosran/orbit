@@ -18,6 +18,7 @@ struct ParsedAieTask {
   int kStages = 1;
   int nLanes = 1;
   int fanout = 1;
+  int mTile = 32;
   int cores = 0;
   int inPlios128 = 0;
   int plios = 0;
@@ -89,8 +90,8 @@ ParsedAieTask parseTaskInfo(const HeterogeneousDomainMappingChoice &choice,
       it != t.staticResourceDemands.end())
     info.plios = int(it->second);
 
-  // Match 4D searched candidate "_aie_pm<PM>_<K>x<N>_f<F>_<C>c" or legacy "_aie_<K>x<N>_<C>c".
-  static const std::regex kGemm4DRe(R"(_aie_pm(\d+)_(\d+)x(\d+)_f(\d+)_(\d+)c)");
+  // Match 4D searched candidate "_aie_pm<PM>_<K>x<N>_f<F>[_m<M>]_<C>c" or legacy "_aie_<K>x<N>_<C>c".
+  static const std::regex kGemm4DRe(R"(_aie_pm(\d+)_(\d+)x(\d+)_f(\d+)(?:_m(\d+))?_(\d+)c)");
   static const std::regex kGemmRe(R"(_aie_(\d+)x(\d+)_(\d+)c)");
   static const std::regex kVecFanoutRe(R"(_aie_(\d+)c_f(\d+))");
   static const std::regex kVecRe(R"(_aie_(\d+)c)");
@@ -101,8 +102,10 @@ ParsedAieTask parseTaskInfo(const HeterogeneousDomainMappingChoice &choice,
     info.kStages = std::stoi(m[2].str());
     info.nLanes = std::stoi(m[3].str());
     info.fanout = std::stoi(m[4].str());
+    if (m[5].matched)
+      info.mTile = std::stoi(m[5].str());
     if (info.cores == 0)
-      info.cores = std::stoi(m[5].str());
+      info.cores = std::stoi(m[6].str());
     if (info.inPlios128 == 0)
       info.inPlios128 = info.pmGroups * info.kStages +
                         (info.kStages * info.nLanes) / std::max(1, info.fanout);
@@ -424,12 +427,13 @@ bool orbit::taskflow::emitVEK280Project(
          << "            adf::plio_128_bits,\n"
          << "            \"data/\" + pfx + \"out_c\" + mpfx + std::to_string(n) + \".txt\");\n";
       ss << "        for (int s = 0; s < " << t.kStages << "; ++s) {\n";
+      std::string kPfx = (t.mTile == 4) ? "aie_bf16_gemv_m4_" : "aie_bf16_gemm_";
       if (t.kStages == 1) {
-        ss << "          k[mg][s][n] = adf::kernel::create(aie_bf16_gemm_single);\n";
+        ss << "          k[mg][s][n] = adf::kernel::create(" << kPfx << "single);\n";
       } else {
-        ss << "          if (s == 0) { k[mg][s][n] = adf::kernel::create(aie_bf16_gemm_kfirst); }\n";
-        ss << "          else if (s < " << (t.kStages - 1) << ") { k[mg][s][n] = adf::kernel::create(aie_bf16_gemm_kmid); }\n";
-        ss << "          else { k[mg][s][n] = adf::kernel::create(aie_bf16_gemm_klast); }\n";
+        ss << "          if (s == 0) { k[mg][s][n] = adf::kernel::create(" << kPfx << "kfirst); }\n";
+        ss << "          else if (s < " << (t.kStages - 1) << ") { k[mg][s][n] = adf::kernel::create(" << kPfx << "kmid); }\n";
+        ss << "          else { k[mg][s][n] = adf::kernel::create(" << kPfx << "klast); }\n";
       }
       ss << "          adf::source(k[mg][s][n]) = \"aie_bf16_gemm_v3.cc\";\n";
       ss << "          adf::runtime<ratio>(k[mg][s][n]) = 0.9;\n";
@@ -445,6 +449,26 @@ bool orbit::taskflow::emitVEK280Project(
            << ") adf::connect(k[mg][s][n].out[0], out_c[mg][n].in[0]);\n";
       }
       ss << "        }\n      }\n    }\n  }\n};\n\n";
+    }
+    // Emit on-chip MemTile streaming chain bridge when ORBIT selects chain_streaming_regions=true
+    if (result.bestChoice.chainStreamingRegions && gemmIdx > 0 && vecIdx > 0) {
+      ss << "// On-chip MemTile streaming bridge (chain_streaming_regions=true: zero DDR roundtrip!)\n"
+         << "class OrbitAieChainedBridge : public adf::graph {\npublic:\n"
+         << "  adf::input_port  in_gemm[8];\n"
+         << "  adf::output_port out_vec[2];\n"
+         << "  adf::shared_buffer<bfloat16> mt_chain;\n"
+         << "  OrbitAieChainedBridge() {\n"
+         << "    mt_chain = adf::shared_buffer<bfloat16>::create({8192}, 8, 2);\n"
+         << "    for (int n = 0; n < 8; ++n) {\n"
+         << "      adf::write_access(mt_chain.in[n]) = adf::tiling({.buffer_dimension={8192}, .tiling_dimension={1024}, .offset={n * 1024}});\n"
+         << "      adf::connect(in_gemm[n], mt_chain.in[n]);\n"
+         << "    }\n"
+         << "    for (int g = 0; g < 2; ++g) {\n"
+         << "      adf::read_access(mt_chain.out[g]) = adf::tiling({.buffer_dimension={8192}, .tiling_dimension={4096}, .offset={g * 4096}});\n"
+         << "      adf::connect(mt_chain.out[g], out_vec[g]);\n"
+         << "    }\n"
+         << "  }\n"
+         << "};\n\n";
     }
     if (!writeFileText(outputDir + "/generated_aie_graph.h", ss.str(), error))
       return false;
@@ -477,12 +501,20 @@ bool orbit::taskflow::emitVEK280Project(
        << "[connectivity]\n";
 
     int gemmCount = 0;
-    for (const auto &t : tasks)
-      if (t.domain == "aie.array" && t.isGemm)
+    bool anyGemvM4 = false;
+    for (const auto &t : tasks) {
+      if (t.domain == "aie.array" && t.isGemm) {
         gemmCount++;
+        if (t.mTile == 4)
+          anyGemvM4 = true;
+      }
+    }
+    const std::string actKernel = anyGemvM4 ? "orbit_pl_act_engine_v4" : "orbit_pl_act_engine_v3";
+    const std::string wgtKernel8 = anyGemvM4 ? "orbit_pl_wgt_q4_512_batch" : "orbit_pl_wgt_q4_512";
+    const std::string outKernel8 = anyGemvM4 ? "orbit_pl_out_unpacker_v4" : "orbit_pl_out_unpacker_v3";
 
     if (gemmCount > 0) {
-      ss << "nk=orbit_pl_act_engine_v3:" << gemmCount << ":";
+      ss << "nk=" << actKernel << ":" << gemmCount << ":";
       for (int i = 0; i < gemmCount; ++i)
         ss << (i ? "." : "") << "act_eng_" << i;
       ss << "\n";
@@ -493,26 +525,49 @@ bool orbit::taskflow::emitVEK280Project(
       if (t.domain != "aie.array" || !t.isGemm)
         continue;
       bool is4Lane = (t.nLanes <= 4);
-      ss << "nk=" << (is4Lane ? "orbit_pl_wgt_q4_256" : "orbit_pl_wgt_q4_512")
+      ss << "nk=" << (is4Lane ? "orbit_pl_wgt_q4_256" : wgtKernel8)
          << ":1:wgt_eng_" << gid << "\n";
-      ss << "nk=" << (is4Lane ? "orbit_pl_out_unpacker_4lane" : "orbit_pl_out_unpacker_v3")
+      ss << "nk=" << (is4Lane ? "orbit_pl_out_unpacker_4lane" : outKernel8)
          << ":1:out_eng_" << gid << "\n";
       gid++;
     }
     ss << "\n";
 
+    // Resolve physical off-chip memory SP tags from target architecture file (never hardcoded!)
+    std::vector<std::string> ddrSpTags;
+    for (const auto &m : target.memories) {
+      if ((m.kind.find("ddr") != std::string::npos ||
+           m.kind.find("hbm") != std::string::npos ||
+           m.id.find("ddr") != std::string::npos) &&
+          !m.spTags.empty()) {
+        ddrSpTags = m.spTags;
+        break;
+      }
+    }
+    if (ddrSpTags.empty())
+      ddrSpTags = {"LPDDR"};
+    auto pickSpTag = [&](int portIdx) -> const std::string & {
+      return ddrSpTags[size_t(portIdx) % ddrSpTags.size()];
+    };
+
     gid = 0;
+    int spPortCursor = 0;
     for (const auto &t : tasks) {
       if (t.domain != "aie.array" || !t.isGemm)
         continue;
       int wgtPorts = (t.nLanes <= 4) ? 2 : 4;
-      ss << "# Sub-grid g" << gid << " (" << t.taskId << ": " << t.cores << " cores, "
-         << t.inPlios128 << " in-PLIOs)\n";
-      ss << "sp=act_eng_" << gid << ".ddr_a:LPDDR\n";
+      ss << "# Sub-grid g" << gid << " (" << t.taskId << ": " << t.cores << " cores, mTile="
+         << t.mTile << ", " << t.inPlios128 << " in-PLIOs)\n";
+      ss << "sp=act_eng_" << gid << ".ddr_a:" << pickSpTag(spPortCursor++) << "\n";
+      if (anyGemvM4) {
+        ss << "sp=act_eng_" << gid << ".cmd_queue:" << pickSpTag(spPortCursor++) << "\n";
+        ss << "sp=wgt_eng_" << gid << ".cmd_queue:" << pickSpTag(spPortCursor++) << "\n";
+        ss << "sp=out_eng_" << gid << ".cmd_queue:" << pickSpTag(spPortCursor++) << "\n";
+      }
       for (int p = 0; p < wgtPorts; ++p)
-        ss << "sp=wgt_eng_" << gid << ".ddr_q4_" << p << ":LPDDR\n";
-      ss << "sp=out_eng_" << gid << ".ddr_c:LPDDR\n";
-      ss << "sp=out_eng_" << gid << ".telemetry_out:LPDDR\n\n";
+        ss << "sp=wgt_eng_" << gid << ".ddr_q4_" << p << ":" << pickSpTag(spPortCursor++) << "\n";
+      ss << "sp=out_eng_" << gid << ".ddr_c:" << pickSpTag(spPortCursor++) << "\n";
+      ss << "sp=out_eng_" << gid << ".telemetry_out:" << pickSpTag(spPortCursor++) << "\n\n";
 
       int wgtLanes = std::max(1, t.nLanes / std::max(1, t.fanout));
       for (int mg = 0; mg < t.pmGroups; ++mg) {
@@ -605,14 +660,18 @@ bool orbit::taskflow::emitVEK280Project(
   // Compiles directly with aarch64-linux-gnu-g++ -DORBIT_VEK280_SILICON to run full 36-layer
   // Qwen2.5-3B-Instruct on live VEK280 silicon using the exact searched sub-grid config!
   {
-    int numGrids = 0, g0Lanes = 8, g1Lanes = 0;
+    int numGrids = 0, g0Lanes = 8, g1Lanes = 0, g0MTile = 32;
     int rmsnormCores = 0, swigluCores = 0, ropeCores = 0, attnCores = 0;
     int rmsnormFanout = 1, swigluFanout = 1, ropeFanout = 1, attnFanout = 1;
     std::string rmsnormGraph, swigluGraph, ropeGraph, attnGraph;
     for (const auto &t : tasks) {
       if (t.domain == "aie.array" && t.isGemm) {
-        if (numGrids == 0) g0Lanes = t.nLanes;
-        else if (numGrids == 1) g1Lanes = t.nLanes;
+        if (numGrids == 0) {
+          g0Lanes = t.nLanes;
+          g0MTile = t.mTile;
+        } else if (numGrids == 1) {
+          g1Lanes = t.nLanes;
+        }
         numGrids++;
       } else if (t.domain == "aie.array" && !t.isGemm) {
         std::string fn = vectorKernelFn(t.taskId);
@@ -653,6 +712,9 @@ bool orbit::taskflow::emitVEK280Project(
        << "  cfg.g1_lanes = " << g1Lanes << ";\n"
        << "  cfg.total_cores = orbit::vek280_gen::kTotalAieCores;\n"
        << "  cfg.total_in_plios = orbit::vek280_gen::kTotalInPlios128;\n"
+       << "  cfg.m_tile = " << g0MTile << ";\n"
+       << "  cfg.use_batch_queue = " << (g0MTile == 4 ? "true" : "false") << ";\n"
+       << "  cfg.chain_streaming = orbit::vek280_gen::kChainStreamingRegions;\n"
        << "  cfg.vec_rmsnorm_cores = " << rmsnormCores << ";\n"
        << "  cfg.vec_rmsnorm_fanout = " << rmsnormFanout << ";\n"
        << "  cfg.vec_swiglu_cores = " << swigluCores << ";\n"
@@ -665,12 +727,13 @@ bool orbit::taskflow::emitVEK280Project(
        << "  cfg.vec_swiglu_graph = \"" << swigluGraph << "\";\n"
        << "  cfg.vec_rope_graph = \"" << ropeGraph << "\";\n"
        << "  cfg.vec_attn_graph = \"" << attnGraph << "\";\n"
-       << "  // Per-op dual-grid dispatch derived from ORBIT's launch-cost threshold:\n"
-       << "  cfg.dual_qkv = false;\n"
-       << "  cfg.dual_o = false;\n"
-       << "  cfg.dual_gateup = (cfg.num_grids >= 2);\n"
-       << "  cfg.dual_down = (cfg.num_grids >= 2);\n"
-       << "  cfg.dual_lmhead = (cfg.num_grids >= 2);\n"
+       << "  // Schedule-driven dual-grid dispatch threshold (derived from searched grid count):\n"
+       << "  cfg.dual_grid_min_n = (cfg.num_grids >= 2) ? 4096 : 0;\n"
+       << "  cfg.dual_qkv = (cfg.num_grids >= 2 && 2560 >= cfg.dual_grid_min_n);\n"
+       << "  cfg.dual_o = (cfg.num_grids >= 2 && 2048 >= cfg.dual_grid_min_n);\n"
+       << "  cfg.dual_gateup = (cfg.num_grids >= 2 && 22016 >= cfg.dual_grid_min_n);\n"
+       << "  cfg.dual_down = (cfg.num_grids >= 2 && 2048 >= cfg.dual_grid_min_n);\n"
+       << "  cfg.dual_lmhead = (cfg.num_grids >= 2 && 152064 >= cfg.dual_grid_min_n);\n"
        << "  return orbit_vek280_run_qwen(argc, argv, cfg);\n"
        << "}\n"
        << "#else\n"

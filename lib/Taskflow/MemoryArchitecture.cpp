@@ -305,6 +305,12 @@ orbit::taskflow::serializeMemoryArchitecture(const StaticConfig &c) {
       entry["physical_channels"] = m.physicalChannels;
     if (m.contentionPenaltyPerExtraPort > 0)
       entry["contention_penalty_per_extra_port"] = m.contentionPenaltyPerExtraPort;
+    if (!m.spTags.empty()) {
+      A tags;
+      for (const auto &tag : m.spTags)
+        tags.push_back(tag);
+      entry["sp_tags"] = std::move(tags);
+    }
     if (!m.accessorLatencyCycles.empty()) {
       O lats;
       for (const auto &kv : m.accessorLatencyCycles)
@@ -523,6 +529,8 @@ bool orbit::taskflow::parseMemoryArchitecture(const V &v, StaticConfig &c,
     }
     if (!readStrings(*x, "accessible_devices", m.accessibleDevices, e) ||
         !readStrings(*x, "accessible_resources", m.accessibleResources, e))
+      return false;
+    if (x->get("sp_tags") && !readStrings(*x, "sp_tags", m.spTags, e))
       return false;
     c.memories.push_back(m);
   }
