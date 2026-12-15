@@ -15,6 +15,13 @@ DEFAULT_STREAMER = os.path.join(SCRIPT_DIR, "stream_qwen_q4_512_fused_weights")
 
 def load_local_tokenizer(weights_dir):
     tok_json = os.path.join(weights_dir, "tokenizer.json")
+    # 1. Zero-dependency pure-Python QwenTokenizer already in repo!
+    pure_tok_dir = os.path.abspath(os.path.join(SCRIPT_DIR, "..", "..", "vek280-pl-gemm", "host"))
+    if os.path.isfile(os.path.join(pure_tok_dir, "qwen_tokenizer.py")):
+        sys.path.insert(0, pure_tok_dir)
+        from qwen_tokenizer import QwenTokenizer
+        tok = QwenTokenizer(tok_json)
+        return tok.encode, tok.decode
     try:
         from tokenizers import Tokenizer
         tok = Tokenizer.from_file(tok_json)
@@ -37,8 +44,8 @@ def main():
     ap.add_argument("--user", default="petalinux")
     ap.add_argument("--port", type=int, default=19280)
     ap.add_argument("--weights", default=DEFAULT_WEIGHTS)
-    ap.add_argument("--xclbin", default="/home/petalinux/orbit_flex48.xclbin")
-    ap.add_argument("--exe", default="/home/petalinux/orbit_vek280_q4_32core/qwen_vek280_q4_48core_flex")
+    ap.add_argument("--xclbin", default="/home/petalinux/orbit_vek280_auto.xclbin")
+    ap.add_argument("--exe", default="/home/petalinux/orbit_vek280_q4_32core/qwen_vek280_q4_48core_auto")
     ap.add_argument("--max-tokens", type=int, default=128)
     ap.add_argument("--system", default="You are a concise, helpful assistant running on an AMD Versal VEK280 FPGA+AIE-ML.")
     args = ap.parse_args()

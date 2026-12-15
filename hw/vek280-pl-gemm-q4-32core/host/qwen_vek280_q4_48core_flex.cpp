@@ -955,21 +955,18 @@ int main(int argc, char **argv) {
         rms_norm_bf16_out_neon(h.data(), lw.post_norm.data(), eng.ptr_a, m, HIDDEN);
       }
 
-      // 2-Core NEON Fused SwiGLU -> direct BF16 into bo_a (ZERO memcpy for M=1!)
-      if (m == 1) {
-        eng.run_gemm_dual(lw.gateup_w, 1, HIDDEN, sync_tel, false);
-        // g_row = ptr_c0[0..11007], u_row = ptr_c0[11008..14591] (3584) + ptr_c1[0..7423] (7424)
-        const int u_in_c0 = int(lw.gateup_w.N0) - INTERMEDIATE; // 3584 (exact mult of 8!)
-        const int u_in_c1 = INTERMEDIATE - u_in_c0;             // 7424 (exact mult of 8!)
-        pool.run_pair(
-            [&]() { swiglu_split_range_neon(eng.ptr_c0, eng.ptr_c0 + INTERMEDIATE, eng.ptr_a, u_in_c0); },
-            [&]() { swiglu_split_range_neon(eng.ptr_c0 + u_in_c0, eng.ptr_c1, eng.ptr_a + u_in_c0, u_in_c1); });
-      } else {
-        eng.run_gemm_dual(lw.gateup_w, m, HIDDEN, sync_tel, true);
+      // 2-Core NEON Fused SwiGLU -> direct BF16 into bo_a (cached c_host avoids uncached DMA reads!)
+      eng.run_gemm_dual(lw.gateup_w, m, HIDDEN, sync_tel, true);
+      if (m >= 2) {
         int mid = m / 2;
         pool.run_pair(
             [&]() { swiglu_fused_range_neon(eng.c_host.data(), eng.ptr_a, 0, mid, 0, INTERMEDIATE); },
             [&]() { swiglu_fused_range_neon(eng.c_host.data(), eng.ptr_a, mid, m, 0, INTERMEDIATE); });
+      } else {
+        int jmid = INTERMEDIATE / 2;
+        pool.run_pair(
+            [&]() { swiglu_fused_range_neon(eng.c_host.data(), eng.ptr_a, 0, 1, 0, jmid); },
+            [&]() { swiglu_fused_range_neon(eng.c_host.data(), eng.ptr_a, 0, 1, jmid, INTERMEDIATE); });
       }
 
       // Down projection [M, 11008] x [11008, 2048] on g0(1280) || g1(768) + direct NEON residual add
