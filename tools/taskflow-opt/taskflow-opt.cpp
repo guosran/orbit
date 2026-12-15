@@ -327,7 +327,8 @@ int main(int argc, char **argv) {
     if (!problemJson)
       return fatal(llvm::toString(problemJson.takeError()));
     HeterogeneousDomainSearchProblem problem;
-    if (!parseHeterogeneousDomainSearchProblem(*problemJson, problem, error))
+    if (!parseHeterogeneousDomainSearchProblem(*problemJson, problem, error,
+                                               &target))
       return fatal(error);
     HeterogeneousDomainSearchOptions opts;
     opts.searchChainingPolicy = heterogeneousDomainChainingSearch;

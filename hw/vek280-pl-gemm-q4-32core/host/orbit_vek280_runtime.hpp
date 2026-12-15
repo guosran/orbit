@@ -372,6 +372,8 @@ struct XrtApi {
   void *(*xrtGraphOpen)(void *, const unsigned char *, const char *) = nullptr;
   int (*xrtGraphRun)(void *, int) = nullptr;
   int (*xrtGraphWaitDone)(void *, int) = nullptr;
+  int (*xrtAIESyncBOAIENB)(void *, void *, const char *, int, size_t, size_t) = nullptr;
+  int (*xrtAIEWaitGMIO)(void *, const char *) = nullptr;
 
   void init() {
     void *h = dlopen("libxrt_coreutil.so.2", RTLD_NOW | RTLD_GLOBAL);
@@ -380,6 +382,9 @@ struct XrtApi {
     auto load = [&](auto &fn, const char *name) {
       fn = reinterpret_cast<std::decay_t<decltype(fn)>>(dlsym(h, name));
       if (!fn) throw std::runtime_error(std::string("dlsym failed: ") + name);
+    };
+    auto load_opt = [&](auto &fn, const char *name) {
+      fn = reinterpret_cast<std::decay_t<decltype(fn)>>(dlsym(h, name));
     };
     load(xrtDeviceOpen, "xrtDeviceOpen");
     load(xrtDeviceLoadXclbinFile, "xrtDeviceLoadXclbinFile");
@@ -396,6 +401,8 @@ struct XrtApi {
     load(xrtGraphOpen, "xrtGraphOpen");
     load(xrtGraphRun, "xrtGraphRun");
     load(xrtGraphWaitDone, "xrtGraphWaitDone");
+    load_opt(xrtAIESyncBOAIENB, "_Z14xrtSyncBOAIENBPvS_PKc18xclBOSyncDirectionmm");
+    load_opt(xrtAIEWaitGMIO, "_Z11xrtGMIOWaitPvPKc");
   }
 };
 
@@ -421,6 +428,18 @@ struct OrbitAutoGridConfig {
   int g1_lanes = 0;
   int total_cores = 32;
   int total_in_plios = 36;
+  int vec_rmsnorm_cores = 0;
+  int vec_rmsnorm_fanout = 1;
+  int vec_swiglu_cores = 0;
+  int vec_swiglu_fanout = 1;
+  int vec_rope_cores = 0;
+  int vec_rope_fanout = 1;
+  int vec_attn_cores = 0;
+  int vec_attn_fanout = 1;
+  std::string vec_rmsnorm_graph;
+  std::string vec_swiglu_graph;
+  std::string vec_rope_graph;
+  std::string vec_attn_graph;
   bool dual_qkv = false;
   bool dual_o = false;
   bool dual_gateup = true;
@@ -448,6 +467,358 @@ struct Vek280EngineFlex48 {
   void *k_act1 = nullptr, *k_wgt1 = nullptr, *k_out1 = nullptr;
   void *r_act1 = nullptr, *r_wgt1 = nullptr, *r_out1 = nullptr;
   void *g1 = nullptr;
+
+  // Generic 2-input 0-PLIO GMIO + MemTile 1-to-F broadcast AIE-ML graph runner
+  // (used by ORBIT's auto-scheduled RMSNorm, SwiGLU, and RoPE AIE-ML graphs).
+  struct AieVec2InGraph {
+    void *g = nullptr;
+    int cores = 0;
+    int fanout = 1;
+    int gmio = 0;
+    int tile_elems = 0;
+    int max_iters = 0;
+    std::string prefix;
+    std::vector<void *> bo_in0, bo_in1, bo_out0;
+    std::vector<uint16_t *> ptr_in0, ptr_in1, ptr_out0;
+
+    bool active() const { return g != nullptr && cores > 0 && gmio > 0; }
+
+    void init(XrtApi &xrt, void *dev, const uint8_t uuid[16],
+              const std::string &graph_name, int n_cores, int f_out,
+              int t_elems, int m_iters) {
+      if (n_cores <= 0 || graph_name.empty() || !xrt.xrtAIESyncBOAIENB ||
+          !xrt.xrtAIEWaitGMIO)
+        return;
+      g = xrt.xrtGraphOpen(dev, uuid, graph_name.c_str());
+      if (!g) return;
+      cores = n_cores;
+      fanout = std::max(1, f_out);
+      gmio = std::max(1, cores / fanout);
+      tile_elems = t_elems;
+      max_iters = m_iters;
+      prefix = graph_name;
+      size_t bo_bytes = static_cast<size_t>(max_iters) * fanout * tile_elems *
+                        sizeof(uint16_t);
+      bo_in0.resize(gmio);
+      bo_in1.resize(gmio);
+      bo_out0.resize(gmio);
+      ptr_in0.resize(gmio);
+      ptr_in1.resize(gmio);
+      ptr_out0.resize(gmio);
+      for (int i = 0; i < gmio; ++i) {
+        bo_in0[i] = xrt.xrtBOAlloc(dev, bo_bytes, 0, 0);
+        bo_in1[i] = xrt.xrtBOAlloc(dev, bo_bytes, 0, 0);
+        bo_out0[i] = xrt.xrtBOAlloc(dev, bo_bytes, 0, 0);
+        ptr_in0[i] = static_cast<uint16_t *>(xrt.xrtBOMap(bo_in0[i]));
+        ptr_in1[i] = static_cast<uint16_t *>(xrt.xrtBOMap(bo_in1[i]));
+        ptr_out0[i] = static_cast<uint16_t *>(xrt.xrtBOMap(bo_out0[i]));
+      }
+    }
+
+    void run_batched(XrtApi &xrt, void *dev, int iters) {
+      size_t bytes = static_cast<size_t>(iters) * fanout * tile_elems *
+                     sizeof(uint16_t);
+      for (int i = 0; i < gmio; ++i) {
+        xrt.xrtBOSync(bo_in0[i], 0, bytes, 0);
+        xrt.xrtBOSync(bo_in1[i], 0, bytes, 0);
+      }
+      xrt.xrtGraphRun(g, iters);
+      for (int i = 0; i < gmio; ++i) {
+        std::string p0 = prefix + ".in0[" + std::to_string(i) + "]";
+        std::string p1 = prefix + ".in1[" + std::to_string(i) + "]";
+        std::string po = prefix + ".out0[" + std::to_string(i) + "]";
+        xrt.xrtAIESyncBOAIENB(dev, bo_in0[i], p0.c_str(), 2, bytes, 0);
+        xrt.xrtAIESyncBOAIENB(dev, bo_in1[i], p1.c_str(), 2, bytes, 0);
+        xrt.xrtAIESyncBOAIENB(dev, bo_out0[i], po.c_str(), 3, bytes, 0);
+      }
+      for (int i = 0; i < gmio; ++i) {
+        std::string po = prefix + ".out0[" + std::to_string(i) + "]";
+        xrt.xrtAIEWaitGMIO(dev, po.c_str());
+        xrt.xrtBOSync(bo_out0[i], 1, bytes, 0);
+      }
+      xrt.xrtGraphWaitDone(g, 10000);
+    }
+  };
+
+  AieVec2InGraph vec_rmsnorm;
+  AieVec2InGraph vec_swiglu;
+  AieVec2InGraph vec_rope;
+
+  // Optional 0-PLIO GMIO AIE-ML GQA Attention sub-grid (auto-discovered from cfg)
+  void *g_attn = nullptr;
+  int attn_cores = 0;
+  int attn_fanout = 1;
+  int attn_gmio = 0;
+  std::string attn_prefix;
+  std::vector<void *> bo_attn_q, bo_attn_k, bo_attn_v, bo_attn_o;
+  std::vector<uint16_t *> ptr_attn_q, ptr_attn_k, ptr_attn_v, ptr_attn_o;
+
+  void init_optional_aie_attn(const OrbitAutoGridConfig &cfg) {
+    vec_rmsnorm.init(xrt, dev, uuid, cfg.vec_rmsnorm_graph,
+                     cfg.vec_rmsnorm_cores, cfg.vec_rmsnorm_fanout,
+                     HIDDEN, /*max_iters=*/(MAX_PROMPT_M + 7) / 8 + 1);
+    vec_swiglu.init(xrt, dev, uuid, cfg.vec_swiglu_graph,
+                    cfg.vec_swiglu_cores, cfg.vec_swiglu_fanout,
+                    256, /*max_iters=*/(MAX_PROMPT_M * (INTERMEDIATE / 256) + 7) / 8 + 1);
+    vec_rope.init(xrt, dev, uuid, cfg.vec_rope_graph,
+                  cfg.vec_rope_cores, cfg.vec_rope_fanout,
+                  HEAD_DIM, /*max_iters=*/(MAX_PROMPT_M * (NUM_Q_HEADS + NUM_KV_HEADS) + 7) / 8 + 1);
+    if (cfg.vec_attn_cores <= 0 || cfg.vec_attn_graph.empty() ||
+        !xrt.xrtAIESyncBOAIENB || !xrt.xrtAIEWaitGMIO)
+      return;
+    g_attn = xrt.xrtGraphOpen(dev, uuid, cfg.vec_attn_graph.c_str());
+    if (!g_attn)
+      return;
+    attn_cores = cfg.vec_attn_cores;
+    attn_fanout = std::max(1, cfg.vec_attn_fanout);
+    attn_gmio = std::max(1, attn_cores / attn_fanout);
+    attn_prefix = cfg.vec_attn_graph;
+    constexpr size_t kTileBytes = 32 * 128 * sizeof(uint16_t);
+    const size_t chan_bytes = static_cast<size_t>(attn_fanout) * kTileBytes;
+    bo_attn_q.resize(attn_gmio);
+    bo_attn_k.resize(attn_gmio);
+    bo_attn_v.resize(attn_gmio);
+    bo_attn_o.resize(attn_gmio);
+    ptr_attn_q.resize(attn_gmio);
+    ptr_attn_k.resize(attn_gmio);
+    ptr_attn_v.resize(attn_gmio);
+    ptr_attn_o.resize(attn_gmio);
+    for (int g = 0; g < attn_gmio; ++g) {
+      bo_attn_q[g] = xrt.xrtBOAlloc(dev, chan_bytes, 0, 0);
+      bo_attn_k[g] = xrt.xrtBOAlloc(dev, chan_bytes, 0, 0);
+      bo_attn_v[g] = xrt.xrtBOAlloc(dev, chan_bytes, 0, 0);
+      bo_attn_o[g] = xrt.xrtBOAlloc(dev, chan_bytes, 0, 0);
+      ptr_attn_q[g] = static_cast<uint16_t *>(xrt.xrtBOMap(bo_attn_q[g]));
+      ptr_attn_k[g] = static_cast<uint16_t *>(xrt.xrtBOMap(bo_attn_k[g]));
+      ptr_attn_v[g] = static_cast<uint16_t *>(xrt.xrtBOMap(bo_attn_v[g]));
+      ptr_attn_o[g] = static_cast<uint16_t *>(xrt.xrtBOMap(bo_attn_o[g]));
+    }
+    std::printf("[ORBIT-AIE-ML] Active AIE graphs: gemm=g0(%dc) rmsnorm=%s(%dc_f%d) "
+                "rope=%s(%dc_f%d) gqa_attn=%s(%dc_f%d) swiglu=%s(%dc_f%d)\n",
+                cfg.g0_lanes * 4,
+                vec_rmsnorm.active() ? "AIE" : "OFF", vec_rmsnorm.cores, vec_rmsnorm.fanout,
+                vec_rope.active() ? "AIE" : "OFF", vec_rope.cores, vec_rope.fanout,
+                g_attn ? "AIE" : "OFF", attn_cores, attn_fanout,
+                vec_swiglu.active() ? "AIE" : "OFF", vec_swiglu.cores, vec_swiglu.fanout);
+    std::fflush(stdout);
+  }
+
+  bool run_aie_rmsnorm(const float *x, const float *gamma, uint16_t *out_bf16,
+                       int m) {
+    if (!vec_rmsnorm.active() || m <= 0) return false;
+    int iters = (m + vec_rmsnorm.cores - 1) / vec_rmsnorm.cores;
+    if (iters > vec_rmsnorm.max_iters) return false;
+    uint16_t gamma_bf16[HIDDEN];
+    for (int i = 0; i < HIDDEN; ++i) gamma_bf16[i] = f32_to_bf16(gamma[i]);
+    for (int it = 0; it < iters; ++it) {
+      for (int c = 0; c < vec_rmsnorm.cores; ++c) {
+        int tok = it * vec_rmsnorm.cores + c;
+        int g = c / vec_rmsnorm.fanout;
+        int f = c % vec_rmsnorm.fanout;
+        size_t off = static_cast<size_t>(it * vec_rmsnorm.fanout + f) * HIDDEN;
+        uint16_t *dst_x = vec_rmsnorm.ptr_in0[g] + off;
+        uint16_t *dst_g = vec_rmsnorm.ptr_in1[g] + off;
+        std::memcpy(dst_g, gamma_bf16, HIDDEN * sizeof(uint16_t));
+        if (tok < m) {
+          const float *src = x + static_cast<size_t>(tok) * HIDDEN;
+          for (int i = 0; i < HIDDEN; ++i) dst_x[i] = f32_to_bf16(src[i]);
+        } else {
+          std::memset(dst_x, 0, HIDDEN * sizeof(uint16_t));
+        }
+      }
+    }
+    vec_rmsnorm.run_batched(xrt, dev, iters);
+    for (int tok = 0; tok < m; ++tok) {
+      int it = tok / vec_rmsnorm.cores;
+      int c = tok % vec_rmsnorm.cores;
+      int g = c / vec_rmsnorm.fanout;
+      int f = c % vec_rmsnorm.fanout;
+      size_t off = static_cast<size_t>(it * vec_rmsnorm.fanout + f) * HIDDEN;
+      std::memcpy(out_bf16 + static_cast<size_t>(tok) * HIDDEN,
+                  vec_rmsnorm.ptr_out0[g] + off, HIDDEN * sizeof(uint16_t));
+    }
+    return true;
+  }
+
+  bool run_aie_swiglu(const uint16_t *gateup_bf16, uint16_t *out_bf16, int m) {
+    if (!vec_swiglu.active() || m <= 0) return false;
+    constexpr int kTile = 256;
+    constexpr int kTilesPerRow = INTERMEDIATE / kTile; // 43
+    int total_tiles = m * kTilesPerRow;
+    int iters = (total_tiles + vec_swiglu.cores - 1) / vec_swiglu.cores;
+    if (iters > vec_swiglu.max_iters) return false;
+    for (int it = 0; it < iters; ++it) {
+      for (int c = 0; c < vec_swiglu.cores; ++c) {
+        int tid = it * vec_swiglu.cores + c;
+        int g = c / vec_swiglu.fanout;
+        int f = c % vec_swiglu.fanout;
+        size_t off = static_cast<size_t>(it * vec_swiglu.fanout + f) * kTile;
+        uint16_t *dst_gate = vec_swiglu.ptr_in0[g] + off;
+        uint16_t *dst_up = vec_swiglu.ptr_in1[g] + off;
+        if (tid < total_tiles) {
+          int s = tid / kTilesPerRow;
+          int j = (tid % kTilesPerRow) * kTile;
+          const uint16_t *row = gateup_bf16 + static_cast<size_t>(s) * GATEUP_DIM;
+          std::memcpy(dst_gate, row + j, kTile * sizeof(uint16_t));
+          std::memcpy(dst_up, row + INTERMEDIATE + j, kTile * sizeof(uint16_t));
+        } else {
+          std::memset(dst_gate, 0, kTile * sizeof(uint16_t));
+          std::memset(dst_up, 0, kTile * sizeof(uint16_t));
+        }
+      }
+    }
+    vec_swiglu.run_batched(xrt, dev, iters);
+    for (int tid = 0; tid < total_tiles; ++tid) {
+      int s = tid / kTilesPerRow;
+      int j = (tid % kTilesPerRow) * kTile;
+      int it = tid / vec_swiglu.cores;
+      int c = tid % vec_swiglu.cores;
+      int g = c / vec_swiglu.fanout;
+      int f = c % vec_swiglu.fanout;
+      size_t off = static_cast<size_t>(it * vec_swiglu.fanout + f) * kTile;
+      std::memcpy(out_bf16 + static_cast<size_t>(s) * INTERMEDIATE + j,
+                  vec_swiglu.ptr_out0[g] + off, kTile * sizeof(uint16_t));
+    }
+    return true;
+  }
+
+  bool run_aie_rope_qkv(const uint16_t *qkv_bf16, const float *q_bias,
+                        const float *k_bias, const float *v_bias,
+                        float *q_out, float *lk, float *lv,
+                        const float *cos_tab, const float *sin_tab,
+                        int m, int pos_start) {
+    if (!vec_rope.active() || m <= 0) return false;
+    constexpr int kHeadsPerTok = NUM_Q_HEADS + NUM_KV_HEADS; // 18
+    int total_heads = m * kHeadsPerTok;
+    int iters = (total_heads + vec_rope.cores - 1) / vec_rope.cores;
+    if (iters > vec_rope.max_iters) return false;
+    // Unpack V (no RoPE) directly into KV cache
+    for (int s = 0; s < m; ++s) {
+      const uint16_t *v_in = qkv_bf16 + static_cast<size_t>(s) * QKV_DIM + HIDDEN + KV_DIM;
+      float *v_dst = lv + static_cast<size_t>(pos_start + s) * KV_DIM;
+      for (int i = 0; i < KV_DIM; ++i)
+        v_dst[i] = bf16_to_f32(v_in[i]) + v_bias[i];
+    }
+    // Pack biased Q & K heads + cos/sin table into MemTile-broadcast GMIO BOs
+    for (int it = 0; it < iters; ++it) {
+      for (int c = 0; c < vec_rope.cores; ++c) {
+        int hid = it * vec_rope.cores + c;
+        int g = c / vec_rope.fanout;
+        int f = c % vec_rope.fanout;
+        size_t off = static_cast<size_t>(it * vec_rope.fanout + f) * HEAD_DIM;
+        uint16_t *dst_x = vec_rope.ptr_in0[g] + off;
+        uint16_t *dst_cs = vec_rope.ptr_in1[g] + off;
+        if (hid < total_heads) {
+          int s = hid / kHeadsPerTok;
+          int h = hid % kHeadsPerTok;
+          int pos = pos_start + s;
+          const uint16_t *row = qkv_bf16 + static_cast<size_t>(s) * QKV_DIM;
+          const uint16_t *src = (h < NUM_Q_HEADS)
+                                    ? (row + h * HEAD_DIM)
+                                    : (row + HIDDEN + (h - NUM_Q_HEADS) * HEAD_DIM);
+          const float *bias = (h < NUM_Q_HEADS)
+                                  ? (q_bias + h * HEAD_DIM)
+                                  : (k_bias + (h - NUM_Q_HEADS) * HEAD_DIM);
+          for (int d = 0; d < HEAD_DIM; ++d)
+            dst_x[d] = f32_to_bf16(bf16_to_f32(src[d]) + bias[d]);
+          const float *cp = cos_tab + pos * (HEAD_DIM / 2);
+          const float *sp = sin_tab + pos * (HEAD_DIM / 2);
+          for (int d = 0; d < HEAD_DIM / 2; ++d) {
+            dst_cs[d] = f32_to_bf16(cp[d]);
+            dst_cs[d + HEAD_DIM / 2] = f32_to_bf16(sp[d]);
+          }
+        } else {
+          std::memset(dst_x, 0, HEAD_DIM * sizeof(uint16_t));
+          std::memset(dst_cs, 0, HEAD_DIM * sizeof(uint16_t));
+        }
+      }
+    }
+    vec_rope.run_batched(xrt, dev, iters);
+    for (int hid = 0; hid < total_heads; ++hid) {
+      int s = hid / kHeadsPerTok;
+      int h = hid % kHeadsPerTok;
+      int it = hid / vec_rope.cores;
+      int c = hid % vec_rope.cores;
+      int g = c / vec_rope.fanout;
+      int f = c % vec_rope.fanout;
+      size_t off = static_cast<size_t>(it * vec_rope.fanout + f) * HEAD_DIM;
+      const uint16_t *src = vec_rope.ptr_out0[g] + off;
+      float *dst = (h < NUM_Q_HEADS)
+                       ? (q_out + static_cast<size_t>(s) * HIDDEN + h * HEAD_DIM)
+                       : (lk + static_cast<size_t>(pos_start + s) * KV_DIM +
+                          (h - NUM_Q_HEADS) * HEAD_DIM);
+      for (int d = 0; d < HEAD_DIM; ++d) dst[d] = bf16_to_f32(src[d]);
+    }
+    return true;
+  }
+
+  // Execute Prefill causal GQA attention (S <= 32, pos_start == 0) natively on
+  // AIE-ML GMIO cores (0 PLIO, supports MemTile 1-to-F scatter/gather).
+  bool run_aie_prefill_gqa_attn(const float *q, const float *kv_k,
+                                const float *kv_v, uint16_t *out_bf16,
+                                int m, int seq_len, int pos_start) {
+    if (!g_attn || attn_cores <= 0 || attn_gmio <= 0 || pos_start != 0 ||
+        m <= 0 || m > 32 || seq_len > 32)
+      return false;
+    constexpr int S_TILE = 32;
+    constexpr int D = 128;
+    constexpr size_t kTileElems = S_TILE * D;
+    constexpr size_t kTileBytes = kTileElems * sizeof(uint16_t);
+    const size_t chan_bytes = static_cast<size_t>(attn_fanout) * kTileBytes;
+    constexpr int kNumQHeads = 16;
+    constexpr int kGroupSize = 8; // 16 Q heads / 2 KV heads
+    for (int h0 = 0; h0 < kNumQHeads; h0 += attn_cores) {
+      for (int g = 0; g < attn_gmio; ++g) {
+        std::memset(ptr_attn_q[g], 0, chan_bytes);
+        std::memset(ptr_attn_k[g], 0, chan_bytes);
+        std::memset(ptr_attn_v[g], 0, chan_bytes);
+        for (int f = 0; f < attn_fanout; ++f) {
+          int qh = h0 + g * attn_fanout + f;
+          if (qh >= kNumQHeads) break;
+          int kvh = qh / kGroupSize;
+          uint16_t *pq = ptr_attn_q[g] + static_cast<size_t>(f) * kTileElems;
+          uint16_t *pk = ptr_attn_k[g] + static_cast<size_t>(f) * kTileElems;
+          uint16_t *pv = ptr_attn_v[g] + static_cast<size_t>(f) * kTileElems;
+          for (int s = 0; s < m; ++s) {
+            for (int d = 0; d < D; ++d) {
+              pq[s * D + d] = f32_to_bf16(q[s * 2048 + qh * D + d]);
+              pk[s * D + d] = f32_to_bf16(kv_k[s * 256 + kvh * D + d]);
+              pv[s * D + d] = f32_to_bf16(kv_v[s * 256 + kvh * D + d]);
+            }
+          }
+        }
+        xrt.xrtBOSync(bo_attn_q[g], 0, chan_bytes, 0);
+        xrt.xrtBOSync(bo_attn_k[g], 0, chan_bytes, 0);
+        xrt.xrtBOSync(bo_attn_v[g], 0, chan_bytes, 0);
+      }
+      xrt.xrtGraphRun(g_attn, 1);
+      for (int g = 0; g < attn_gmio; ++g) {
+        std::string p0 = attn_prefix + ".in0[" + std::to_string(g) + "]";
+        std::string p1 = attn_prefix + ".in1[" + std::to_string(g) + "]";
+        std::string p2 = attn_prefix + ".in2[" + std::to_string(g) + "]";
+        std::string po = attn_prefix + ".out0[" + std::to_string(g) + "]";
+        xrt.xrtAIESyncBOAIENB(dev, bo_attn_q[g], p0.c_str(), 2, chan_bytes, 0);
+        xrt.xrtAIESyncBOAIENB(dev, bo_attn_k[g], p1.c_str(), 2, chan_bytes, 0);
+        xrt.xrtAIESyncBOAIENB(dev, bo_attn_v[g], p2.c_str(), 2, chan_bytes, 0);
+        xrt.xrtAIESyncBOAIENB(dev, bo_attn_o[g], po.c_str(), 3, chan_bytes, 0);
+      }
+      for (int g = 0; g < attn_gmio; ++g) {
+        std::string po = attn_prefix + ".out0[" + std::to_string(g) + "]";
+        xrt.xrtAIEWaitGMIO(dev, po.c_str());
+        xrt.xrtBOSync(bo_attn_o[g], 1, chan_bytes, 0);
+        for (int f = 0; f < attn_fanout; ++f) {
+          int qh = h0 + g * attn_fanout + f;
+          if (qh >= kNumQHeads) break;
+          const uint16_t *po_ptr = ptr_attn_o[g] + static_cast<size_t>(f) * kTileElems;
+          for (int s = 0; s < m; ++s)
+            std::memcpy(out_bf16 + s * 2048 + qh * D, po_ptr + s * D,
+                        D * sizeof(uint16_t));
+        }
+      }
+      xrt.xrtGraphWaitDone(g_attn, 10000);
+    }
+    return true;
+  }
 
   int grp = 0;
 
@@ -478,7 +849,7 @@ struct Vek280EngineFlex48 {
     double t0 = now_ms();
     if (xrt.xrtGraphRun(g0, total_tiles_g0) != 0)
       throw std::runtime_error("xrtGraphRun(g0) failed");
-    if (xrt.xrtGraphRun(g1, total_tiles_g1) != 0)
+    if (g1 && total_tiles_g1 > 0 && xrt.xrtGraphRun(g1, total_tiles_g1) != 0)
       throw std::runtime_error("xrtGraphRun(g1) failed");
     double dt = now_ms() - t0;
     t_graph_ms += dt;
@@ -489,14 +860,14 @@ struct Vek280EngineFlex48 {
     double t0 = now_ms();
     if (xrt.xrtGraphWaitDone(g0, 20000) != 0)
       throw std::runtime_error("xrtGraphWaitDone(g0) failed");
-    if (xrt.xrtGraphWaitDone(g1, 20000) != 0)
+    if (g1 && xrt.xrtGraphWaitDone(g1, 20000) != 0)
       throw std::runtime_error("xrtGraphWaitDone(g1) failed");
     double dt = now_ms() - t0;
     t_graph_ms += dt;
     gemm_wall_ms += dt;
   }
 
-  void open(const std::string &xclbin_path) {
+  void open(const std::string &xclbin_path, bool enable_g1 = true) {
     xrt.init();
     dev = xrt.xrtDeviceOpen(0);
     if (!dev) throw std::runtime_error("xrtDeviceOpen(0) failed");
@@ -509,30 +880,38 @@ struct Vek280EngineFlex48 {
     k_out0 = xrt.xrtPLKernelOpen(dev, uuid, "orbit_pl_out_unpacker_v3:{out_eng_0}");
     g0     = xrt.xrtGraphOpen(dev, uuid, "g0");
 
-    k_act1 = xrt.xrtPLKernelOpen(dev, uuid, "orbit_pl_act_engine_v3:{act_eng_1}");
-    k_wgt1 = xrt.xrtPLKernelOpen(dev, uuid, "orbit_pl_wgt_q4_256:{wgt_eng_1}");
-    k_out1 = xrt.xrtPLKernelOpen(dev, uuid, "orbit_pl_out_unpacker_4lane:{out_eng_1}");
-    g1     = xrt.xrtGraphOpen(dev, uuid, "g1");
+    if (!k_act0 || !k_wgt0 || !k_out0 || !g0)
+      throw std::runtime_error("Failed to open g0 PL kernels or AIE graph");
 
-    if (!k_act0 || !k_wgt0 || !k_out0 || !g0 || !k_act1 || !k_wgt1 || !k_out1 || !g1)
-      throw std::runtime_error("Failed to open Phase 4 48-core dual-grid kernels or graphs");
+    if (enable_g1) {
+      k_act1 = xrt.xrtPLKernelOpen(dev, uuid, "orbit_pl_act_engine_v3:{act_eng_1}");
+      k_wgt1 = xrt.xrtPLKernelOpen(dev, uuid, "orbit_pl_wgt_q4_256:{wgt_eng_1}");
+      k_out1 = xrt.xrtPLKernelOpen(dev, uuid, "orbit_pl_out_unpacker_4lane:{out_eng_1}");
+      g1     = xrt.xrtGraphOpen(dev, uuid, "g1");
+      if (!k_act1 || !k_wgt1 || !k_out1 || !g1)
+        throw std::runtime_error("Failed to open Phase 4 48-core dual-grid kernels or graphs");
+    }
 
     grp = xrt.xrtKernelArgGroupId(k_wgt0, 0);
     r_act0 = xrt.xrtRunOpen(k_act0);
     r_wgt0 = xrt.xrtRunOpen(k_wgt0);
     r_out0 = xrt.xrtRunOpen(k_out0);
-    r_act1 = xrt.xrtRunOpen(k_act1);
-    r_wgt1 = xrt.xrtRunOpen(k_wgt1);
-    r_out1 = xrt.xrtRunOpen(k_out1);
+    if (enable_g1) {
+      r_act1 = xrt.xrtRunOpen(k_act1);
+      r_wgt1 = xrt.xrtRunOpen(k_wgt1);
+      r_out1 = xrt.xrtRunOpen(k_out1);
+    }
 
     bo_a = alloc_bo(size_t(MAX_PROMPT_M) * INTERMEDIATE * 2, reinterpret_cast<void **>(&ptr_a));
 
-    size_t c0_elems = std::max(size_t(MAX_PROMPT_M) * 14592, size_t(101376));
-    size_t c1_elems = std::max(size_t(MAX_PROMPT_M) * 7424,  size_t(50688));
+    size_t c0_elems = std::max(size_t(MAX_PROMPT_M) * GATEUP_DIM, size_t(152064));
     bo_c0 = alloc_bo(c0_elems * 2, reinterpret_cast<void **>(&ptr_c0));
-    bo_c1 = alloc_bo(c1_elems * 2, reinterpret_cast<void **>(&ptr_c1));
     bo_t0 = alloc_bo(4096, reinterpret_cast<void **>(&ptr_t0));
-    bo_t1 = alloc_bo(4096, reinterpret_cast<void **>(&ptr_t1));
+    if (enable_g1) {
+      size_t c1_elems = std::max(size_t(MAX_PROMPT_M) * 7424, size_t(50688));
+      bo_c1 = alloc_bo(c1_elems * 2, reinterpret_cast<void **>(&ptr_c1));
+      bo_t1 = alloc_bo(4096, reinterpret_cast<void **>(&ptr_t1));
+    }
     c_host.resize(size_t(MAX_PROMPT_M) * GATEUP_DIM);
 
     // Pre-bind constant BO args ONCE!
@@ -540,9 +919,11 @@ struct Vek280EngineFlex48 {
     xrt.xrtRunSetArg(r_out0, 8, bo_c0);
     xrt.xrtRunSetArg(r_out0, 9, bo_t0);
 
-    xrt.xrtRunSetArg(r_act1, 0, bo_a);
-    xrt.xrtRunSetArg(r_out1, 4, bo_c1);
-    xrt.xrtRunSetArg(r_out1, 5, bo_t1);
+    if (enable_g1) {
+      xrt.xrtRunSetArg(r_act1, 0, bo_a);
+      xrt.xrtRunSetArg(r_out1, 4, bo_c1);
+      xrt.xrtRunSetArg(r_out1, 5, bo_t1);
+    }
   }
 
   void *alloc_bo(size_t nbytes, void **mapped_out = nullptr) {
@@ -803,7 +1184,8 @@ static int orbit_vek280_run_qwen(int argc, char **argv, const OrbitAutoGridConfi
   }
 
   Vek280EngineFlex48 eng;
-  eng.open(xclbin_path);
+  eng.open(xclbin_path, cfg.num_grids >= 2);
+  eng.init_optional_aie_attn(cfg);
   DualCorePool pool;
 
   int srv = socket(AF_INET, SOCK_STREAM, 0);
@@ -921,96 +1303,121 @@ static int orbit_vek280_run_qwen(int argc, char **argv, const OrbitAutoGridConfi
       float *lk = kv_k.data() + size_t(l) * layer_kv_elems;
       float *lv = kv_v.data() + size_t(l) * layer_kv_elems;
 
-      // 1. RMSNorm -> FUSED QKV [M, 2048] x [2048, 2560] on g0 (32-core, zero copy!)
-      if (m >= 4) {
-        int mid = m / 2;
-        pool.run_pair(
-            [&]() { rms_norm_bf16_out_neon(h.data(), lw.in_norm.data(), eng.ptr_a, mid, HIDDEN); },
-            [&]() { rms_norm_bf16_out_neon(h.data() + size_t(mid) * HIDDEN, lw.in_norm.data(),
-                                           eng.ptr_a + size_t(mid) * HIDDEN, m - mid, HIDDEN); });
-      } else {
-        rms_norm_bf16_out_neon(h.data(), lw.in_norm.data(), eng.ptr_a, m, HIDDEN);
+      // 1. RMSNorm (AIE-ML if scheduled by ORBIT, else NEON) -> FUSED QKV [M, 2048] x [2048, 2560]
+      if (!eng.run_aie_rmsnorm(h.data(), lw.in_norm.data(), eng.ptr_a, m)) {
+        if (m >= 4) {
+          int mid = m / 2;
+          pool.run_pair(
+              [&]() { rms_norm_bf16_out_neon(h.data(), lw.in_norm.data(), eng.ptr_a, mid, HIDDEN); },
+              [&]() { rms_norm_bf16_out_neon(h.data() + size_t(mid) * HIDDEN, lw.in_norm.data(),
+                                             eng.ptr_a + size_t(mid) * HIDDEN, m - mid, HIDDEN); });
+        } else {
+          rms_norm_bf16_out_neon(h.data(), lw.in_norm.data(), eng.ptr_a, m, HIDDEN);
+        }
       }
       eng.run_gemm_dual(lw.qkv_w, m, HIDDEN, sync_tel, false);
       const uint16_t *qkv_out = lw.qkv_w.use_dual ? eng.c_host.data() : eng.ptr_c0;
 
-      // Unpack QKV + Bias + RoPE + KV-cache update
-      if (m >= 4) {
-        int mid = m / 2;
-        pool.run_pair(
-            [&]() { unpack_qkv_and_rope_range(qkv_out, lw.q_bias.data(), lw.k_bias.data(), lw.v_bias.data(),
-                                              q_buf.data(), lk, lv, cos_tab.data(), sin_tab.data(), 0, mid, pos_start); },
-            [&]() { unpack_qkv_and_rope_range(qkv_out, lw.q_bias.data(), lw.k_bias.data(), lw.v_bias.data(),
-                                              q_buf.data(), lk, lv, cos_tab.data(), sin_tab.data(), mid, m, pos_start); });
-      } else {
-        unpack_qkv_and_rope_range(qkv_out, lw.q_bias.data(), lw.k_bias.data(), lw.v_bias.data(),
-                                  q_buf.data(), lk, lv, cos_tab.data(), sin_tab.data(), 0, m, pos_start);
+      // Unpack QKV + Bias + RoPE (AIE-ML if scheduled by ORBIT, else NEON) + KV-cache update
+      if (!eng.run_aie_rope_qkv(qkv_out, lw.q_bias.data(), lw.k_bias.data(), lw.v_bias.data(),
+                                q_buf.data(), lk, lv, cos_tab.data(), sin_tab.data(), m, pos_start)) {
+        if (m >= 4) {
+          int mid = m / 2;
+          pool.run_pair(
+              [&]() { unpack_qkv_and_rope_range(qkv_out, lw.q_bias.data(), lw.k_bias.data(), lw.v_bias.data(),
+                                                q_buf.data(), lk, lv, cos_tab.data(), sin_tab.data(), 0, mid, pos_start); },
+              [&]() { unpack_qkv_and_rope_range(qkv_out, lw.q_bias.data(), lw.k_bias.data(), lw.v_bias.data(),
+                                                q_buf.data(), lk, lv, cos_tab.data(), sin_tab.data(), mid, m, pos_start); });
+        } else {
+          unpack_qkv_and_rope_range(qkv_out, lw.q_bias.data(), lw.k_bias.data(), lw.v_bias.data(),
+                                    q_buf.data(), lk, lv, cos_tab.data(), sin_tab.data(), 0, m, pos_start);
+        }
       }
 
-      // 2-Core NEON GQA Attention -> direct BF16 into bo_a
-      if (m >= 4) {
-        int mid = m / 2;
-        pool.run_pair(
-            [&]() { gqa_causal_attn_worker(q_buf.data(), lk, lv, eng.ptr_a, 0, mid, 0, NUM_KV_HEADS, seq_len, pos_start); },
-            [&]() { gqa_causal_attn_worker(q_buf.data(), lk, lv, eng.ptr_a, mid, m, 0, NUM_KV_HEADS, seq_len, pos_start); });
-      } else {
-        pool.run_pair(
-            [&]() { gqa_causal_attn_worker(q_buf.data(), lk, lv, eng.ptr_a, 0, m, 0, 1, seq_len, pos_start); },
-            [&]() { gqa_causal_attn_worker(q_buf.data(), lk, lv, eng.ptr_a, 0, m, 1, 2, seq_len, pos_start); });
+      // AIE-ML GMIO Causal GQA Attention (0 PLIO), with automatic NEON fallback
+      if (!eng.run_aie_prefill_gqa_attn(q_buf.data(), lk, lv, eng.ptr_a, m,
+                                        seq_len, pos_start)) {
+        if (m >= 4) {
+          int mid = m / 2;
+          pool.run_pair(
+              [&]() { gqa_causal_attn_worker(q_buf.data(), lk, lv, eng.ptr_a, 0, mid, 0, NUM_KV_HEADS, seq_len, pos_start); },
+              [&]() { gqa_causal_attn_worker(q_buf.data(), lk, lv, eng.ptr_a, mid, m, 0, NUM_KV_HEADS, seq_len, pos_start); });
+        } else {
+          pool.run_pair(
+              [&]() { gqa_causal_attn_worker(q_buf.data(), lk, lv, eng.ptr_a, 0, m, 0, 1, seq_len, pos_start); },
+              [&]() { gqa_causal_attn_worker(q_buf.data(), lk, lv, eng.ptr_a, 0, m, 1, 2, seq_len, pos_start); });
+        }
       }
 
       // O projection [M, 2048] x [2048, 2048] on g0 (32-core, zero copy!) + NEON residual add
       eng.run_gemm_dual(lw.o_w, m, HIDDEN, sync_tel, false);
       bf16_res_add_f32_neon(eng.ptr_c0, h.data(), size_t(m) * HIDDEN);
 
-      // 2. Post-attention RMSNorm -> FUSED Gate+Up [M, 2048] x [2048, 22016] on g0(14592) || g1(7424)
-      if (m >= 4) {
-        int mid = m / 2;
-        pool.run_pair(
-            [&]() { rms_norm_bf16_out_neon(h.data(), lw.post_norm.data(), eng.ptr_a, mid, HIDDEN); },
-            [&]() { rms_norm_bf16_out_neon(h.data() + size_t(mid) * HIDDEN, lw.post_norm.data(),
-                                           eng.ptr_a + size_t(mid) * HIDDEN, m - mid, HIDDEN); });
-      } else {
-        rms_norm_bf16_out_neon(h.data(), lw.post_norm.data(), eng.ptr_a, m, HIDDEN);
+      // 2. Post-attention RMSNorm (AIE-ML if scheduled by ORBIT, else NEON) -> FUSED Gate+Up
+      if (!eng.run_aie_rmsnorm(h.data(), lw.post_norm.data(), eng.ptr_a, m)) {
+        if (m >= 4) {
+          int mid = m / 2;
+          pool.run_pair(
+              [&]() { rms_norm_bf16_out_neon(h.data(), lw.post_norm.data(), eng.ptr_a, mid, HIDDEN); },
+              [&]() { rms_norm_bf16_out_neon(h.data() + size_t(mid) * HIDDEN, lw.post_norm.data(),
+                                             eng.ptr_a + size_t(mid) * HIDDEN, m - mid, HIDDEN); });
+        } else {
+          rms_norm_bf16_out_neon(h.data(), lw.post_norm.data(), eng.ptr_a, m, HIDDEN);
+        }
       }
 
-      // 2-Core NEON Fused SwiGLU -> direct BF16 into bo_a (cached c_host avoids uncached DMA reads!)
-      eng.run_gemm_dual(lw.gateup_w, m, HIDDEN, sync_tel, true);
-      if (m >= 2) {
-        int mid = m / 2;
-        pool.run_pair(
-            [&]() { swiglu_fused_range_neon(eng.c_host.data(), eng.ptr_a, 0, mid, 0, INTERMEDIATE); },
-            [&]() { swiglu_fused_range_neon(eng.c_host.data(), eng.ptr_a, mid, m, 0, INTERMEDIATE); });
-      } else {
-        int jmid = INTERMEDIATE / 2;
-        pool.run_pair(
-            [&]() { swiglu_fused_range_neon(eng.c_host.data(), eng.ptr_a, 0, 1, 0, jmid); },
-            [&]() { swiglu_fused_range_neon(eng.c_host.data(), eng.ptr_a, 0, 1, jmid, INTERMEDIATE); });
+      // Fused SwiGLU (AIE-ML if scheduled by ORBIT, else NEON; zero-copy ptr_c0 when single-grid!)
+      eng.run_gemm_dual(lw.gateup_w, m, HIDDEN, sync_tel, lw.gateup_w.use_dual);
+      const uint16_t *gateup_out = lw.gateup_w.use_dual ? eng.c_host.data() : eng.ptr_c0;
+      if (!eng.run_aie_swiglu(gateup_out, eng.ptr_a, m)) {
+        if (m >= 2) {
+          int mid = m / 2;
+          pool.run_pair(
+              [&]() { swiglu_fused_range_neon(gateup_out, eng.ptr_a, 0, mid, 0, INTERMEDIATE); },
+              [&]() { swiglu_fused_range_neon(gateup_out, eng.ptr_a, mid, m, 0, INTERMEDIATE); });
+        } else {
+          int jmid = INTERMEDIATE / 2;
+          pool.run_pair(
+              [&]() { swiglu_fused_range_neon(gateup_out, eng.ptr_a, 0, 1, 0, jmid); },
+              [&]() { swiglu_fused_range_neon(gateup_out, eng.ptr_a, 0, 1, jmid, INTERMEDIATE); });
+        }
       }
 
-      // Down projection [M, 11008] x [11008, 2048] on g0(1280) || g1(768) + direct NEON residual add
+      // Down projection [M, 11008] x [11008, 2048] + zero-copy residual add
       if (m == 1) {
         eng.run_gemm_dual(lw.down_w, 1, INTERMEDIATE, sync_tel, false);
         bf16_res_add_f32_neon(eng.ptr_c0, h.data(), lw.down_w.N0);
-        bf16_res_add_f32_neon(eng.ptr_c1, h.data() + lw.down_w.N0, lw.down_w.N1);
+        if (lw.down_w.N1 > 0)
+          bf16_res_add_f32_neon(eng.ptr_c1, h.data() + lw.down_w.N0, lw.down_w.N1);
       } else {
-        eng.run_gemm_dual(lw.down_w, m, INTERMEDIATE, sync_tel, true);
-        bf16_res_add_f32_neon(eng.c_host.data(), h.data(), size_t(m) * HIDDEN);
+        eng.run_gemm_dual(lw.down_w, m, INTERMEDIATE, sync_tel, lw.down_w.use_dual);
+        const uint16_t *down_out = lw.down_w.use_dual ? eng.c_host.data() : eng.ptr_c0;
+        bf16_res_add_f32_neon(down_out, h.data(), size_t(m) * HIDDEN);
       }
     }
 
-    // 3. Final RMSNorm -> LM-Head on g0(101376) || g1(50688) -> Zero-Copy Dual-Core Argmax!
-    rms_norm_bf16_out_neon(h.data() + size_t(m - 1) * HIDDEN, final_norm.data(), eng.ptr_a, 1, HIDDEN);
+    // 3. Final RMSNorm (AIE-ML if scheduled by ORBIT, else NEON) -> LM-Head -> Zero-Copy Argmax!
+    if (!eng.run_aie_rmsnorm(h.data() + size_t(m - 1) * HIDDEN, final_norm.data(), eng.ptr_a, 1)) {
+      rms_norm_bf16_out_neon(h.data() + size_t(m - 1) * HIDDEN, final_norm.data(), eng.ptr_a, 1, HIDDEN);
+    }
     eng.run_gemm_dual(lm_head_w, 1, HIDDEN, sync_tel, false);
     eng.end_token_graphs();
 
     int i0 = 0, i1 = 0; float v0 = -1e30f, v1 = -1e30f;
-    int n0 = int(lm_head_w.N0);
-    int rem = VOCAB_SIZE - n0;
-    pool.run_pair(
-        [&]() { argmax_bf16_range(eng.ptr_c0, 0, n0, i0, v0); },
-        [&]() { argmax_bf16_range(eng.ptr_c1, 0, rem, i1, v1); });
-    return (v0 >= v1) ? i0 : (n0 + i1);
+    if (lm_head_w.use_dual && lm_head_w.N1 > 0) {
+      int n0 = int(lm_head_w.N0);
+      int rem = VOCAB_SIZE - n0;
+      pool.run_pair(
+          [&]() { argmax_bf16_range(eng.ptr_c0, 0, n0, i0, v0); },
+          [&]() { argmax_bf16_range(eng.ptr_c1, 0, rem, i1, v1); });
+      return (v0 >= v1) ? i0 : (n0 + i1);
+    } else {
+      int mid = VOCAB_SIZE / 2;
+      pool.run_pair(
+          [&]() { argmax_bf16_range(eng.ptr_c0, 0, mid, i0, v0); },
+          [&]() { argmax_bf16_range(eng.ptr_c0, mid, VOCAB_SIZE, i1, v1); });
+      return (v0 >= v1) ? i0 : i1;
+    }
   };
 
   // ---- INTERACTIVE CHAT MODE (load weights once, chat forever!) ----

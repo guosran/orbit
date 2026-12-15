@@ -104,7 +104,7 @@ HeterogeneousDomainSearchResult searchHeterogeneousDomainMapping(
 
 bool parseHeterogeneousDomainSearchProblem(
     const llvm::json::Value &input, HeterogeneousDomainSearchProblem &problem,
-    std::string &error);
+    std::string &error, const StaticConfig *target = nullptr);
 
 llvm::json::Value serializeHeterogeneousDomainSearchResult(
     const StaticConfig &target,

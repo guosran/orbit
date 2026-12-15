@@ -191,9 +191,17 @@ bool orbit::taskflow::validateMemoryArchitecture(const StaticConfig &c,
         !domain(l.domain) || l.minBytes < 0 || l.maxBytes < l.minBytes ||
         l.temporaryBytes < 0 || !std::isfinite(l.latencyMs) ||
         l.latencyMs < 0 || !std::isfinite(l.bandwidthBytesPerMs) ||
-        l.bandwidthBytesPerMs < 0 ||
-        (l.transferMode != "materialized" && l.transferMode != "streaming") ||
-        !std::isfinite(l.initiationIntervalMs) || l.initiationIntervalMs < 0 ||
+        l.bandwidthBytesPerMs < 0)
+      return fail(e, "invalid transfer path/resource/domain/cost");
+    if (l.transferMode != "materialized" && l.transferMode != "streaming")
+      return fail(e, "invalid link transfer_mode");
+    if (l.commMode != "unicast" && l.commMode != "broadcast" &&
+        l.commMode != "packet_multicast" && l.commMode != "cascade" &&
+        l.commMode != "neighbor_shared")
+      return fail(e, "invalid link comm_mode: " + l.commMode);
+    if (l.maxFanout <= 0 || l.repeatCountMax <= 0 || l.portsPerChannel <= 0)
+      return fail(e, "invalid link fanout/repeat_count/ports_per_channel");
+    if (!std::isfinite(l.initiationIntervalMs) || l.initiationIntervalMs < 0 ||
         l.fifoDepthBytes < 0 || l.maxDims < 0 || l.maxStrideBytes < 0)
       return fail(e, "invalid transfer path/resource/domain/cost");
     for (const auto &demand : l.staticResourceDemands) {
@@ -281,6 +289,28 @@ orbit::taskflow::serializeMemoryArchitecture(const StaticConfig &c) {
     }
     if (m.alignmentBytes != 1)
       entry["alignment_bytes"] = m.alignmentBytes;
+    if (m.numBanks > 0)
+      entry["num_banks"] = m.numBanks;
+    if (m.bankWidthBytes > 0)
+      entry["bank_width_bytes"] = m.bankWidthBytes;
+    if (m.readPorts > 0)
+      entry["read_ports"] = m.readPorts;
+    if (m.writePorts > 0)
+      entry["write_ports"] = m.writePorts;
+    if (m.accessCycles > 0)
+      entry["access_cycles"] = m.accessCycles;
+    if (m.bandwidthBytesPerMs > 0)
+      entry["bandwidth_bytes_per_ms"] = m.bandwidthBytesPerMs;
+    if (m.physicalChannels > 0)
+      entry["physical_channels"] = m.physicalChannels;
+    if (m.contentionPenaltyPerExtraPort > 0)
+      entry["contention_penalty_per_extra_port"] = m.contentionPenaltyPerExtraPort;
+    if (!m.accessorLatencyCycles.empty()) {
+      O lats;
+      for (const auto &kv : m.accessorLatencyCycles)
+        lats[kv.first] = kv.second;
+      entry["accessor_latency_cycles"] = std::move(lats);
+    }
     memories.push_back(std::move(entry));
   }
   for (const auto &l : c.links) {
@@ -309,6 +339,16 @@ orbit::taskflow::serializeMemoryArchitecture(const StaticConfig &c) {
                  : "uncalibrated"}};
     if (l.transferMode != "materialized")
       entry["transfer_mode"] = l.transferMode;
+    if (l.commMode != "unicast")
+      entry["comm_mode"] = l.commMode;
+    if (l.maxFanout > 1)
+      entry["max_fanout"] = l.maxFanout;
+    if (l.supportsInFlightRelayout)
+      entry["supports_in_flight_relayout"] = true;
+    if (l.repeatCountMax > 1)
+      entry["repeat_count_max"] = l.repeatCountMax;
+    if (l.portsPerChannel > 1)
+      entry["ports_per_channel"] = l.portsPerChannel;
     if (l.initiationIntervalMs > 0)
       entry["initiation_interval_ms"] = l.initiationIntervalMs;
     if (l.fifoDepthBytes > 0)
@@ -325,10 +365,19 @@ orbit::taskflow::serializeMemoryArchitecture(const StaticConfig &c) {
     }
     links.push_back(std::move(entry));
   }
-  return O{{"domains", std::move(domains)},
-           {"resources", std::move(resources)},
-           {"memories", std::move(memories)},
-           {"links", std::move(links)}};
+  O root{{"domains", std::move(domains)},
+         {"resources", std::move(resources)},
+         {"memories", std::move(memories)},
+         {"links", std::move(links)}};
+  if (!c.name.empty())
+    root["name"] = c.name;
+  if (c.clockFreqMHz > 0)
+    root["clock_freq_mhz"] = c.clockFreqMHz;
+  if (c.arrayCols > 0)
+    root["array_cols"] = c.arrayCols;
+  if (c.arrayRows > 0)
+    root["array_rows"] = c.arrayRows;
+  return root;
 }
 bool orbit::taskflow::parseMemoryArchitecture(const V &v, StaticConfig &c,
                                               std::string &e) {
@@ -336,6 +385,26 @@ bool orbit::taskflow::parseMemoryArchitecture(const V &v, StaticConfig &c,
   auto o = v.getAsObject();
   if (!o)
     return fail(e, "expected target object");
+  if (auto nm = o->getString("name"))
+    c.name = nm->str();
+  if (const V *p = o->get("clock_freq_mhz")) {
+    if (auto n = p->getAsNumber())
+      c.clockFreqMHz = *n;
+    else
+      return fail(e, "clock_freq_mhz must be number");
+  }
+  if (const V *p = o->get("array_cols")) {
+    if (auto n = p->getAsInteger())
+      c.arrayCols = *n;
+    else
+      return fail(e, "array_cols must be integer");
+  }
+  if (const V *p = o->get("array_rows")) {
+    if (auto n = p->getAsInteger())
+      c.arrayRows = *n;
+    else
+      return fail(e, "array_rows must be integer");
+  }
   if (auto v = o->get("domains"))
     if (!v->getAsArray())
       return fail(e, "domains must be array");
@@ -418,6 +487,40 @@ bool orbit::taskflow::parseMemoryArchitecture(const V &v, StaticConfig &c,
         return fail(e, "integer memory alignment required");
       m.alignmentBytes = *alignment;
     }
+    for (auto entry :
+         {std::make_pair("num_banks", &m.numBanks),
+          std::make_pair("bank_width_bytes", &m.bankWidthBytes),
+          std::make_pair("read_ports", &m.readPorts),
+          std::make_pair("write_ports", &m.writePorts),
+          std::make_pair("physical_channels", &m.physicalChannels)})
+      if (const V *p = x->get(entry.first)) {
+        auto val = p->getAsInteger();
+        if (!val || *val < 0)
+          return fail(e, std::string("invalid integer memory field ") + entry.first);
+        *entry.second = *val;
+      }
+    for (auto entry :
+         {std::make_pair("access_cycles", &m.accessCycles),
+          std::make_pair("bandwidth_bytes_per_ms", &m.bandwidthBytesPerMs),
+          std::make_pair("contention_penalty_per_extra_port",
+                         &m.contentionPenaltyPerExtraPort)})
+      if (const V *p = x->get(entry.first)) {
+        auto val = p->getAsNumber();
+        if (!val || *val < 0)
+          return fail(e, std::string("invalid numeric memory field ") + entry.first);
+        *entry.second = *val;
+      }
+    if (auto value = x->get("accessor_latency_cycles")) {
+      auto lats = value->getAsObject();
+      if (!lats)
+        return fail(e, "accessor_latency_cycles must be object");
+      for (const auto &entry : *lats) {
+        auto val = entry.second.getAsNumber();
+        if (!val || *val < 0)
+          return fail(e, "invalid accessor_latency_cycles value");
+        m.accessorLatencyCycles[entry.first.str()] = *val;
+      }
+    }
     if (!readStrings(*x, "accessible_devices", m.accessibleDevices, e) ||
         !readStrings(*x, "accessible_resources", m.accessibleResources, e))
       return false;
@@ -430,7 +533,7 @@ bool orbit::taskflow::parseMemoryArchitecture(const V &v, StaticConfig &c,
                     {"id", "source", "target", "resource", "domain", "memory",
                      "source_device", "target_device", "source_layout",
                      "target_layout", "source_dtype", "target_dtype",
-                     "transfer_mode"},
+                     "transfer_mode", "comm_mode"},
                     e))
       return fail(e, "invalid link");
     StaticTransfer l;
@@ -468,6 +571,24 @@ bool orbit::taskflow::parseMemoryArchitecture(const V &v, StaticConfig &c,
       l.provenance = {string(*p, "kind"), string(*p, "source")};
     if (auto mode = x->getString("transfer_mode"))
       l.transferMode = mode->str();
+    if (auto cmode = x->getString("comm_mode"))
+      l.commMode = cmode->str();
+    if (const V *p = x->get("supports_in_flight_relayout")) {
+      auto b = p->getAsBoolean();
+      if (!b)
+        return fail(e, "supports_in_flight_relayout must be boolean");
+      l.supportsInFlightRelayout = *b;
+    }
+    for (auto entry :
+         {std::make_pair("max_fanout", &l.maxFanout),
+          std::make_pair("repeat_count_max", &l.repeatCountMax),
+          std::make_pair("ports_per_channel", &l.portsPerChannel)})
+      if (const V *p = x->get(entry.first)) {
+        auto val = p->getAsInteger();
+        if (!val || *val <= 0)
+          return fail(e, std::string("invalid integer link field ") + entry.first);
+        *entry.second = *val;
+      }
     if (const V *p = x->get("initiation_interval_ms")) {
       auto n = p->getAsNumber();
       if (!n)

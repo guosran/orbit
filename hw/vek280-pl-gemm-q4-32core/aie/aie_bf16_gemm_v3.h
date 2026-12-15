@@ -28,3 +28,10 @@ void aie_bf16_gemm_klast(
     adf::output_async_buffer<bfloat16, adf::extents<GEMM_M_TILE * GEMM_N_TILE>> &__restrict outC,
     input_stream<int32> *__restrict inCfg,
     input_cascade<accfloat> *__restrict inCasc);
+
+// Single-stage GEMM (k_cascade == 1): no cascade ports, writes directly to outC
+void aie_bf16_gemm_single(
+    adf::input_async_buffer<bfloat16, adf::extents<GEMM_M_TILE * GEMM_K_TILE>> &__restrict inA,
+    adf::input_async_buffer<bfloat16, adf::extents<GEMM_K_TILE * GEMM_N_TILE>> &__restrict inB,
+    adf::output_async_buffer<bfloat16, adf::extents<GEMM_M_TILE * GEMM_N_TILE>> &__restrict outC,
+    input_stream<int32> *__restrict inCfg);

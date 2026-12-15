@@ -41,6 +41,20 @@ struct StaticMemory {
   // False means physical byte capacity is not modeled by this target. The
   // internal INT64_MAX ceiling is arithmetic accounting, never physical SRAM.
   bool capacityKnown = true;
+  // Fine-grained SRAM / DRAM architecture parameters (imported from target file;
+  // aligned with amoeba/Orbit TargetArchitecture HardwareMemory):
+  int64_t numBanks = 0;
+  int64_t bankWidthBytes = 0;
+  int64_t readPorts = 0;
+  int64_t writePorts = 0;
+  double accessCycles = 0.0;
+  double bandwidthBytesPerMs = 0.0;
+  // Off-chip channel contention model (e.g., 4-channel LPDDR4 on VEK280):
+  int64_t physicalChannels = 0;
+  double contentionPenaltyPerExtraPort = 0.0;
+  // Optional per-accessor direct access latency in cycles (e.g., local L1 = 0,
+  // N/S/E/W neighbor shared L1 = 1, adjacent-column MemTile = 2).
+  std::map<std::string, double> accessorLatencyCycles;
 };
 struct StaticTransfer {
   std::string id, source, target, resource, memory, sourceLayout, targetLayout;
@@ -52,6 +66,13 @@ struct StaticTransfer {
   // "materialized" (store-and-forward buffer transfer, default) or "streaming"
   // (pipelined PLIO / AIE cascade / ObjectFIFO channel with II & FIFO depth).
   std::string transferMode = "materialized";
+  // On-chip communication primitive:
+  // "unicast" | "broadcast" | "packet_multicast" | "cascade" | "neighbor_shared"
+  std::string commMode = "unicast";
+  int64_t maxFanout = 1;
+  bool supportsInFlightRelayout = false;
+  int64_t repeatCountMax = 1;
+  int64_t portsPerChannel = 1;
   double initiationIntervalMs = 0;
   int64_t fifoDepthBytes = 0;
   // Optional DMA capability ceilings (0 = unconstrained, e.g. PL layout engine).
@@ -65,6 +86,10 @@ struct StaticAssumptions {
   std::string overlap;
 };
 struct StaticConfig {
+  std::string name;
+  double clockFreqMHz = 0.0;
+  int64_t arrayCols = 0;
+  int64_t arrayRows = 0;
   std::vector<StaticResourceDomain> domains;
   std::vector<StaticResource> resources;
   std::vector<StaticMemory> memories;

@@ -1,9 +1,13 @@
 {
+  "name": "AMD_Versal_VEK280_xcve2802",
+  "clock_freq_mhz": 1000.0,
+  "array_cols": 38,
+  "array_rows": 8,
   "domains": [
     { "id": "versal.xcve2802", "parent": "", "kind": "chip" },
     { "id": "ps.arm", "parent": "versal.xcve2802", "kind": "processor" },
     { "id": "pl.fabric", "parent": "versal.xcve2802", "kind": "fpga_fabric" },
-    { "id": "aie.array", "parent": "versal.xcve2802", "kind": "spatial_array" }
+    { "id": "aie.array", "parent": "versal.xcve2802", "kind": "spatial_array", "coordinates": { "cols": 38, "rows": 8 } }
   ],
   "resources": [
     { "id": "arm_a72_neon", "kind": "compute", "device": "ps.arm", "capacity": 2, "domain": "ps.arm", "allocation_mode": "temporal" },
@@ -17,9 +21,17 @@
     { "id": "aie_vec_slot3", "kind": "compute", "device": "aie.array", "capacity": 1, "domain": "aie.array", "allocation_mode": "temporal" },
     { "id": "pl_fabric_ip", "kind": "compute", "device": "pl.fabric", "capacity": 16, "domain": "pl.fabric", "allocation_mode": "temporal" },
     { "id": "noc_dma", "kind": "transfer", "device": "versal.xcve2802", "capacity": 4, "domain": "versal.xcve2802", "allocation_mode": "temporal" },
+    { "id": "aie_gmio_dma", "kind": "transfer", "device": "aie.array", "capacity": 16, "domain": "aie.array", "allocation_mode": "temporal" },
+    { "id": "aie_stream_switch", "kind": "communication", "device": "aie.array", "capacity": 304, "domain": "aie.array", "allocation_mode": "temporal" },
+    { "id": "aie_cascade_link", "kind": "communication", "device": "aie.array", "capacity": 304, "domain": "aie.array", "allocation_mode": "temporal" },
+    { "id": "aie_neighbor_bus", "kind": "communication", "device": "aie.array", "capacity": 304, "domain": "aie.array", "allocation_mode": "temporal" },
     { "id": "aie_ml_cores", "kind": "shared", "device": "aie.array", "capacity": 304, "domain": "aie.array", "allocation_mode": "spatial_static" },
     { "id": "aie_in_plio_128b", "kind": "shared", "device": "aie.array", "capacity": 56, "domain": "aie.array", "allocation_mode": "spatial_static" },
     { "id": "aie_plio_ports", "kind": "shared", "device": "aie.array", "capacity": 120, "domain": "aie.array", "allocation_mode": "spatial_static" },
+    { "id": "aie_in_gmio_channels", "kind": "shared", "device": "aie.array", "capacity": 24, "domain": "aie.array", "allocation_mode": "spatial_static" },
+    { "id": "aie_out_gmio_channels", "kind": "shared", "device": "aie.array", "capacity": 24, "domain": "aie.array", "allocation_mode": "spatial_static" },
+    { "id": "memtile_s2mm_channels", "kind": "shared", "device": "aie.array", "capacity": 228, "domain": "aie.array", "allocation_mode": "spatial_static" },
+    { "id": "memtile_mm2s_channels", "kind": "shared", "device": "aie.array", "capacity": 228, "domain": "aie.array", "allocation_mode": "spatial_static" },
     { "id": "pl_lut", "kind": "shared", "device": "pl.fabric", "capacity": 520704, "domain": "pl.fabric", "allocation_mode": "spatial_static" },
     { "id": "pl_bram", "kind": "shared", "device": "pl.fabric", "capacity": 600, "domain": "pl.fabric", "allocation_mode": "spatial_static" },
     { "id": "pl_uram", "kind": "shared", "device": "pl.fabric", "capacity": 264, "domain": "pl.fabric", "allocation_mode": "spatial_static" },
@@ -29,6 +41,10 @@
     {
       "id": "ddr_lpddr4",
       "capacity_bytes": 8589934592,
+      "alignment_bytes": 64,
+      "physical_channels": 4,
+      "bandwidth_bytes_per_ms": 40000000.0,
+      "contention_penalty_per_extra_port": 0.06,
       "accessible_devices": ["ps.arm"],
       "accessible_resources": ["arm_a72_neon"],
       "domain": "ps.arm",
@@ -37,6 +53,12 @@
     {
       "id": "pl_uram_cache",
       "capacity_bytes": 9961472,
+      "alignment_bytes": 64,
+      "num_banks": 264,
+      "bank_width_bytes": 9,
+      "read_ports": 1,
+      "write_ports": 1,
+      "access_cycles": 1.0,
       "accessible_devices": ["pl.fabric"],
       "accessible_resources": ["pl_fabric_ip"],
       "domain": "pl.fabric",
@@ -45,6 +67,17 @@
     {
       "id": "aie_memtile_sram",
       "capacity_bytes": 39845888,
+      "alignment_bytes": 16,
+      "num_banks": 16,
+      "bank_width_bytes": 16,
+      "read_ports": 6,
+      "write_ports": 6,
+      "access_cycles": 2.0,
+      "bandwidth_bytes_per_ms": 38400000.0,
+      "accessor_latency_cycles": {
+        "local_column_dma": 2.0,
+        "adjacent_column_dma": 3.0
+      },
       "accessible_devices": ["aie.array"],
       "accessible_resources": [
         "aie_gemm_slot0", "aie_gemm_slot1", "aie_gemm_slot2", "aie_gemm_slot3",
@@ -52,6 +85,31 @@
       ],
       "domain": "aie.array",
       "kind": "on-chip-memtile"
+    },
+    {
+      "id": "aie_l1_sram",
+      "capacity_bytes": 65536,
+      "alignment_bytes": 32,
+      "num_banks": 8,
+      "bank_width_bytes": 16,
+      "read_ports": 2,
+      "write_ports": 1,
+      "access_cycles": 1.0,
+      "bandwidth_bytes_per_ms": 64000000.0,
+      "accessor_latency_cycles": {
+        "local_tile": 0.0,
+        "neighbor_north": 1.0,
+        "neighbor_south": 1.0,
+        "neighbor_east": 1.0,
+        "neighbor_west": 1.0
+      },
+      "accessible_devices": ["aie.array"],
+      "accessible_resources": [
+        "aie_gemm_slot0", "aie_gemm_slot1", "aie_gemm_slot2", "aie_gemm_slot3",
+        "aie_vec_slot0", "aie_vec_slot1", "aie_vec_slot2", "aie_vec_slot3"
+      ],
+      "domain": "aie.array",
+      "kind": "on-chip-l1-sram"
     }
   ],
   "links": [
@@ -63,6 +121,7 @@
       "latency_ms": 0.002,
       "bandwidth_bytes_per_ms": 19200000.0,
       "transfer_mode": "streaming",
+      "comm_mode": "unicast",
       "initiation_interval_ms": 0.0004
     },
     {
@@ -71,27 +130,82 @@
       "target": "aie_memtile_sram",
       "resource": "noc_dma",
       "latency_ms": 0.002,
-      "bandwidth_bytes_per_ms": 19200000.0,
+      "bandwidth_bytes_per_ms": 4800000.0,
       "transfer_mode": "streaming",
+      "comm_mode": "broadcast",
+      "max_fanout": 4,
+      "ports_per_channel": 8,
       "initiation_interval_ms": 0.0004
+    },
+    {
+      "id": "memtile_to_l1_broadcast",
+      "source": "aie_memtile_sram",
+      "target": "aie_l1_sram",
+      "resource": "aie_stream_switch",
+      "latency_ms": 0.0004,
+      "bandwidth_bytes_per_ms": 38400000.0,
+      "transfer_mode": "streaming",
+      "comm_mode": "broadcast",
+      "max_fanout": 4,
+      "supports_in_flight_relayout": true,
+      "repeat_count_max": 256,
+      "max_dims": 4,
+      "max_stride_bytes": 4194304
+    },
+    {
+      "id": "aie_l1_cascade",
+      "source": "aie_l1_sram",
+      "target": "aie_memtile_sram",
+      "resource": "aie_cascade_link",
+      "latency_ms": 0.000064,
+      "bandwidth_bytes_per_ms": 64000000.0,
+      "transfer_mode": "streaming",
+      "comm_mode": "cascade",
+      "max_fanout": 1
+    },
+    {
+      "id": "aie_l1_neighbor_shared",
+      "source": "aie_l1_sram",
+      "target": "aie_memtile_sram",
+      "resource": "aie_neighbor_bus",
+      "latency_ms": 0.000001,
+      "bandwidth_bytes_per_ms": 64000000.0,
+      "transfer_mode": "streaming",
+      "comm_mode": "neighbor_shared",
+      "max_fanout": 4
+    },
+    {
+      "id": "l1_to_memtile_stream",
+      "source": "aie_l1_sram",
+      "target": "aie_memtile_sram",
+      "resource": "aie_stream_switch",
+      "latency_ms": 0.0004,
+      "bandwidth_bytes_per_ms": 38400000.0,
+      "transfer_mode": "streaming",
+      "comm_mode": "unicast",
+      "supports_in_flight_relayout": true,
+      "max_dims": 4,
+      "max_stride_bytes": 4194304
     },
     {
       "id": "ddr_to_aie_dma",
       "source": "ddr_lpddr4",
       "target": "aie_memtile_sram",
-      "resource": "noc_dma",
+      "resource": "aie_gmio_dma",
       "latency_ms": 0.015,
       "bandwidth_bytes_per_ms": 18000000.0,
-      "transfer_mode": "materialized"
+      "transfer_mode": "materialized",
+      "comm_mode": "unicast"
     },
     {
       "id": "aie_to_ddr_dma",
       "source": "aie_memtile_sram",
       "target": "ddr_lpddr4",
-      "resource": "noc_dma",
+      "resource": "aie_gmio_dma",
       "latency_ms": 0.015,
       "bandwidth_bytes_per_ms": 18000000.0,
-      "transfer_mode": "materialized"
+      "transfer_mode": "materialized",
+      "comm_mode": "unicast"
     },
     {
       "id": "ddr_to_pl",
@@ -100,7 +214,8 @@
       "resource": "noc_dma",
       "latency_ms": 0.012,
       "bandwidth_bytes_per_ms": 18000000.0,
-      "transfer_mode": "materialized"
+      "transfer_mode": "materialized",
+      "comm_mode": "unicast"
     },
     {
       "id": "pl_to_ddr",
@@ -109,7 +224,8 @@
       "resource": "noc_dma",
       "latency_ms": 0.012,
       "bandwidth_bytes_per_ms": 18000000.0,
-      "transfer_mode": "materialized"
+      "transfer_mode": "materialized",
+      "comm_mode": "unicast"
     }
   ]
 }

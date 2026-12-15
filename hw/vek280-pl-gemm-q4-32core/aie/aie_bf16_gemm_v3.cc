@@ -139,3 +139,24 @@ void aie_bf16_gemm_klast(
     }
   outC.release();
 }
+
+// Single-stage GEMM (k_cascade == 1): accumulate locally and write BF16 directly to outC
+void aie_bf16_gemm_single(
+    adf::input_async_buffer<bfloat16, adf::extents<GEMM_M_TILE * GEMM_K_TILE>> &__restrict inA,
+    adf::input_async_buffer<bfloat16, adf::extents<GEMM_K_TILE * GEMM_N_TILE>> &__restrict inB,
+    adf::output_async_buffer<bfloat16, adf::extents<GEMM_M_TILE * GEMM_N_TILE>> &__restrict outC,
+    input_stream<int32> *__restrict inCfg) {
+  const int32 k_steps = readincr(inCfg);
+  accumulate_local_k(inA, inB, k_steps);
+
+  outC.acquire();
+  bfloat16 *__restrict pC = outC.data();
+  for (int i = 0; i < (GEMM_M_TILE * GEMM_N_TILE) / 16; ++i)
+    chess_prepare_for_pipelining
+    chess_loop_range(64, 64) {
+      aie::accum<accfloat, 16> a;
+      a.from_vector(aie::load_v<16>(acc_mem + i * 16));
+      aie::store_v(pC + i * 16, a.to_vector<bfloat16>());
+    }
+  outC.release();
+}

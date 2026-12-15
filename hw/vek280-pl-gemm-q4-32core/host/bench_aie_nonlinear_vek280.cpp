@@ -67,9 +67,9 @@ struct XrtApi {
     load(xrtBOAlloc, "xrtBOAlloc");
     load(xrtBOMap, "xrtBOMap");
     load(xrtBOSync, "xrtBOSync");
-    load(xrtAIESyncBO, "xrtAIESyncBO");
-    load(xrtAIESyncBOAIENB, "xrtAIESyncBOAIENB");
-    load(xrtAIEWaitGMIO, "xrtAIEWaitGMIO");
+    load(xrtAIESyncBO, "xrtSyncBOAIE");
+    load(xrtAIESyncBOAIENB, "_Z14xrtSyncBOAIENBPvS_PKc18xclBOSyncDirectionmm");
+    load(xrtAIEWaitGMIO, "_Z11xrtGMIOWaitPvPKc");
   }
 };
 
@@ -140,15 +140,15 @@ int main(int argc, char **argv) {
   xrt.xrtGraphRun(g_rms, ITERS + 1);
   // Warmup + correctness check
   for (int c = 0; c < N_CORES; ++c) {
-    std::string p0 = "rmsnorm_in0_" + std::to_string(c);
-    std::string p1 = "rmsnorm_in1_" + std::to_string(c);
-    std::string po = "rmsnorm_out0_" + std::to_string(c);
-    xrt.xrtAIESyncBOAIENB(dev, bo_rx[c], p0.c_str(), 0, RMS_BYTES, 0);
-    xrt.xrtAIESyncBOAIENB(dev, bo_rg[c], p1.c_str(), 0, RMS_BYTES, 0);
-    xrt.xrtAIESyncBOAIENB(dev, bo_ry[c], po.c_str(), 1, RMS_BYTES, 0);
+    std::string p0 = "g_vec_rmsnorm.in0[" + std::to_string(c) + "]";
+    std::string p1 = "g_vec_rmsnorm.in1[" + std::to_string(c) + "]";
+    std::string po = "g_vec_rmsnorm.out0[" + std::to_string(c) + "]";
+    xrt.xrtAIESyncBOAIENB(dev, bo_rx[c], p0.c_str(), 2, RMS_BYTES, 0);
+    xrt.xrtAIESyncBOAIENB(dev, bo_rg[c], p1.c_str(), 2, RMS_BYTES, 0);
+    xrt.xrtAIESyncBOAIENB(dev, bo_ry[c], po.c_str(), 3, RMS_BYTES, 0);
   }
   for (int c = 0; c < N_CORES; ++c) {
-    xrt.xrtAIEWaitGMIO(dev, ("rmsnorm_out0_" + std::to_string(c)).c_str());
+    xrt.xrtAIEWaitGMIO(dev, ("g_vec_rmsnorm.out0[" + std::to_string(c) + "]").c_str());
     xrt.xrtBOSync(bo_ry[c], 1, RMS_BYTES, 0);
     for (int i = 0; i < RMS_LEN; ++i) got_rms[c * RMS_LEN + i] = bf16_to_f32(py[c][i]);
   }
@@ -158,12 +158,12 @@ int main(int argc, char **argv) {
   for (int it = 0; it < ITERS; ++it) {
     double t0 = now_us();
     for (int c = 0; c < N_CORES; ++c) {
-      xrt.xrtAIESyncBOAIENB(dev, bo_rx[c], ("rmsnorm_in0_" + std::to_string(c)).c_str(), 0, RMS_BYTES, 0);
-      xrt.xrtAIESyncBOAIENB(dev, bo_rg[c], ("rmsnorm_in1_" + std::to_string(c)).c_str(), 0, RMS_BYTES, 0);
-      xrt.xrtAIESyncBOAIENB(dev, bo_ry[c], ("rmsnorm_out0_" + std::to_string(c)).c_str(), 1, RMS_BYTES, 0);
+      xrt.xrtAIESyncBOAIENB(dev, bo_rx[c], ("g_vec_rmsnorm.in0[" + std::to_string(c) + "]").c_str(), 2, RMS_BYTES, 0);
+      xrt.xrtAIESyncBOAIENB(dev, bo_rg[c], ("g_vec_rmsnorm.in1[" + std::to_string(c) + "]").c_str(), 2, RMS_BYTES, 0);
+      xrt.xrtAIESyncBOAIENB(dev, bo_ry[c], ("g_vec_rmsnorm.out0[" + std::to_string(c) + "]").c_str(), 3, RMS_BYTES, 0);
     }
     for (int c = 0; c < N_CORES; ++c)
-      xrt.xrtAIEWaitGMIO(dev, ("rmsnorm_out0_" + std::to_string(c)).c_str());
+      xrt.xrtAIEWaitGMIO(dev, ("g_vec_rmsnorm.out0[" + std::to_string(c) + "]").c_str());
     rms_us.push_back(now_us() - t0);
   }
   xrt.xrtGraphWaitDone(g_rms, 10000);
@@ -202,12 +202,12 @@ int main(int argc, char **argv) {
 
   xrt.xrtGraphRun(g_swig, ITERS + 1);
   for (int c = 0; c < N_CORES; ++c) {
-    xrt.xrtAIESyncBOAIENB(dev, bo_sg[c], ("swiglu_in0_" + std::to_string(c)).c_str(), 0, SWIG_BYTES, 0);
-    xrt.xrtAIESyncBOAIENB(dev, bo_su[c], ("swiglu_in1_" + std::to_string(c)).c_str(), 0, SWIG_BYTES, 0);
-    xrt.xrtAIESyncBOAIENB(dev, bo_sy[c], ("swiglu_out0_" + std::to_string(c)).c_str(), 1, SWIG_BYTES, 0);
+    xrt.xrtAIESyncBOAIENB(dev, bo_sg[c], ("g_vec_swiglu.in0[" + std::to_string(c) + "]").c_str(), 2, SWIG_BYTES, 0);
+    xrt.xrtAIESyncBOAIENB(dev, bo_su[c], ("g_vec_swiglu.in1[" + std::to_string(c) + "]").c_str(), 2, SWIG_BYTES, 0);
+    xrt.xrtAIESyncBOAIENB(dev, bo_sy[c], ("g_vec_swiglu.out0[" + std::to_string(c) + "]").c_str(), 3, SWIG_BYTES, 0);
   }
   for (int c = 0; c < N_CORES; ++c) {
-    xrt.xrtAIEWaitGMIO(dev, ("swiglu_out0_" + std::to_string(c)).c_str());
+    xrt.xrtAIEWaitGMIO(dev, ("g_vec_swiglu.out0[" + std::to_string(c) + "]").c_str());
     xrt.xrtBOSync(bo_sy[c], 1, SWIG_BYTES, 0);
     for (int i = 0; i < SWIG_TILE; ++i) got_sw[c * SWIG_TILE + i] = bf16_to_f32(psy[c][i]);
   }
@@ -217,12 +217,12 @@ int main(int argc, char **argv) {
   for (int it = 0; it < ITERS; ++it) {
     double t0 = now_us();
     for (int c = 0; c < N_CORES; ++c) {
-      xrt.xrtAIESyncBOAIENB(dev, bo_sg[c], ("swiglu_in0_" + std::to_string(c)).c_str(), 0, SWIG_BYTES, 0);
-      xrt.xrtAIESyncBOAIENB(dev, bo_su[c], ("swiglu_in1_" + std::to_string(c)).c_str(), 0, SWIG_BYTES, 0);
-      xrt.xrtAIESyncBOAIENB(dev, bo_sy[c], ("swiglu_out0_" + std::to_string(c)).c_str(), 1, SWIG_BYTES, 0);
+      xrt.xrtAIESyncBOAIENB(dev, bo_sg[c], ("g_vec_swiglu.in0[" + std::to_string(c) + "]").c_str(), 2, SWIG_BYTES, 0);
+      xrt.xrtAIESyncBOAIENB(dev, bo_su[c], ("g_vec_swiglu.in1[" + std::to_string(c) + "]").c_str(), 2, SWIG_BYTES, 0);
+      xrt.xrtAIESyncBOAIENB(dev, bo_sy[c], ("g_vec_swiglu.out0[" + std::to_string(c) + "]").c_str(), 3, SWIG_BYTES, 0);
     }
     for (int c = 0; c < N_CORES; ++c)
-      xrt.xrtAIEWaitGMIO(dev, ("swiglu_out0_" + std::to_string(c)).c_str());
+      xrt.xrtAIEWaitGMIO(dev, ("g_vec_swiglu.out0[" + std::to_string(c) + "]").c_str());
     sw_us.push_back(now_us() - t0);
   }
   xrt.xrtGraphWaitDone(g_swig, 10000);

@@ -92,6 +92,7 @@ ParsedAieTask parseTaskInfo(const HeterogeneousDomainMappingChoice &choice,
   // Match 4D searched candidate "_aie_pm<PM>_<K>x<N>_f<F>_<C>c" or legacy "_aie_<K>x<N>_<C>c".
   static const std::regex kGemm4DRe(R"(_aie_pm(\d+)_(\d+)x(\d+)_f(\d+)_(\d+)c)");
   static const std::regex kGemmRe(R"(_aie_(\d+)x(\d+)_(\d+)c)");
+  static const std::regex kVecFanoutRe(R"(_aie_(\d+)c_f(\d+))");
   static const std::regex kVecRe(R"(_aie_(\d+)c)");
   std::smatch m;
   if (std::regex_search(info.candidateId, m, kGemm4DRe)) {
@@ -113,6 +114,12 @@ ParsedAieTask parseTaskInfo(const HeterogeneousDomainMappingChoice &choice,
       info.cores = std::stoi(m[3].str());
     if (info.inPlios128 == 0)
       info.inPlios128 = info.kStages + info.kStages * info.nLanes;
+  } else if (std::regex_search(info.candidateId, m, kVecFanoutRe)) {
+    info.isGemm = false;
+    info.cores = std::stoi(m[1].str());
+    info.fanout = std::max(1, std::stoi(m[2].str()));
+    info.kStages = std::min(info.cores, 8);
+    info.nLanes = (info.cores + info.kStages - 1) / info.kStages;
   } else if (std::regex_search(info.candidateId, m, kVecRe)) {
     info.isGemm = false;
     info.cores = std::stoi(m[1].str());
@@ -137,9 +144,15 @@ std::string vectorKernelFn(const std::string &taskId) {
   if (taskId.find("swiglu") != std::string::npos)
     return "aie_bf16_swiglu_v1";
   if (taskId.find("attn") != std::string::npos ||
-      taskId.find("rope") != std::string::npos)
+      taskId.find("gqa") != std::string::npos)
     return "aie_bf16_gqa_attn_v1";
-  return "aie_bf16_vec_op_v1";
+  if (taskId.find("rope") != std::string::npos)
+    return "aie_bf16_rope_v1";
+  return "aie_bf16_rmsnorm_v1";
+}
+
+bool vectorKernelHasThreeInputs(const std::string &fn) {
+  return fn == "aie_bf16_gqa_attn_v1";
 }
 
 } // namespace
@@ -158,14 +171,26 @@ bool orbit::taskflow::emitVEK280Project(
     return false;
   }
 
+  int archCols = (target.arrayCols > 0) ? int(target.arrayCols) : 38;
+  int archRows = (target.arrayRows > 0) ? int(target.arrayRows) : 8;
+  int archMaxCores = archCols * archRows;
+  int archMaxInPlios = 56;
+  for (const auto &r : target.resources) {
+    if (r.id == "aie_ml_cores" && r.capacity > 0)
+      archMaxCores = int(r.capacity);
+    if (r.id == "aie_in_plio_128b" && r.capacity > 0)
+      archMaxInPlios = int(r.capacity);
+  }
+
   std::vector<ParsedAieTask> tasks;
   tasks.reserve(result.bestChoice.tasks.size());
-  // Simple exact 2D shelf floorplanner on VEK280's 38 cols x 8 rows AIE-ML
-  // array (reserving cols 0..1 for platform/NoC, usable cols 2..37 = 36 cols).
-  bool grid[38][8] = {};
+  // Exact 2D shelf floorplanner driven by target architecture arrayCols x arrayRows
+  // (reserving cols 0..1 for platform/NoC when archCols > 4).
+  std::vector<std::vector<bool>> grid(archCols, std::vector<bool>(archRows, false));
+  int startCol = (archCols > 4) ? 2 : 0;
   auto placeRect = [&](int wCols, int hRows, int &outCol, int &outRow) -> bool {
-    for (int c = 2; c + wCols <= 38; ++c) {
-      for (int r = 0; r + hRows <= 8; ++r) {
+    for (int c = startCol; c + wCols <= archCols; ++c) {
+      for (int r = 0; r + hRows <= archRows; ++r) {
         bool ok = true;
         for (int dc = 0; dc < wCols && ok; ++dc)
           for (int dr = 0; dr < hRows && ok; ++dr)
@@ -190,16 +215,40 @@ bool orbit::taskflow::emitVEK280Project(
   for (size_t i = 0; i < result.bestChoice.tasks.size(); ++i) {
     auto info = parseTaskInfo(result.bestChoice, result, i);
     if (info.domain == "aie.array") {
-      info.stackVert = (info.pmGroups * info.kStages <= 8);
+      info.stackVert = (info.pmGroups * info.kStages <= archRows);
       int wCols = std::max(1, info.stackVert ? info.nLanes : (info.pmGroups * info.nLanes));
-      int hRows = std::max(1, std::min(8, info.stackVert ? (info.pmGroups * info.kStages) : info.kStages));
-      if (!placeRect(wCols, hRows, info.colStart, info.rowStart)) {
+      int hRows = std::max(1, std::min(archRows, info.stackVert ? (info.pmGroups * info.kStages) : info.kStages));
+      bool placed = placeRect(wCols, hRows, info.colStart, info.rowStart);
+      if (!placed && !info.isGemm) {
+        // Independent GMIO vector/attention cores do not require a single
+        // contiguous rectangle: pack them into any remaining free AIE-ML tiles.
+        int remaining = info.cores;
+        int firstCol = -1, firstRow = -1;
+        for (int c = startCol; c < archCols && remaining > 0; ++c) {
+          for (int r = 0; r < archRows && remaining > 0; ++r) {
+            if (!grid[c][r]) {
+              grid[c][r] = true;
+              if (firstCol < 0) { firstCol = c; firstRow = r; }
+              maxUsedCol = std::max(maxUsedCol, c);
+              remaining--;
+            }
+          }
+        }
+        if (remaining == 0) {
+          info.colStart = firstCol;
+          info.rowStart = firstRow;
+          placed = true;
+        }
+      }
+      if (!placed) {
         error = "VEK280 codegen: 2D floorplanner could not pack task '" +
                 info.taskId + "' (" + std::to_string(wCols) + "x" +
-                std::to_string(hRows) + ") into 38x8 AIE-ML array";
+                std::to_string(hRows) + ") into " + std::to_string(archCols) +
+                "x" + std::to_string(archRows) + " AIE-ML array";
         return false;
       }
-      maxUsedCol = std::max(maxUsedCol, info.colStart + wCols - 1);
+      if (info.isGemm)
+        maxUsedCol = std::max(maxUsedCol, info.colStart + wCols - 1);
       totalAieCores += info.cores;
       totalInPlios128 += info.inPlios128;
       totalPlioPorts += info.plios;
@@ -229,30 +278,110 @@ bool orbit::taskflow::emitVEK280Project(
       if (!t.isGemm) {
         std::string vid = sanitizeIdent(t.taskId);
         std::string fn = vectorKernelFn(t.taskId);
+        bool threeIn = vectorKernelHasThreeInputs(fn);
+        int fanout = std::max(1, t.fanout);
+        int gmioGroups = std::max(1, t.cores / fanout);
+        int tileElems = 2048;
+        if (fn == "aie_bf16_swiglu_v1") tileElems = 256;
+        else if (fn == "aie_bf16_rope_v1") tileElems = 128;
+        else if (fn == "aie_bf16_gqa_attn_v1") tileElems = 4096;
         int gid = vecIdx++;
         vecGraphNames.push_back("g_vec_" + vid);
-        ss << "// Nonlinear AIE-ML vector sub-grid '" << t.taskId << "': "
-           << t.cores << " AIE-ML cores via native GMIO (0 PLIO, 0 PL LUT!)\n";
+        ss << "// Nonlinear/Attention AIE-ML sub-grid '" << t.taskId << "': "
+           << t.cores << " AIE-ML cores (MemTile fanout=" << fanout
+           << ", GMIO groups=" << gmioGroups << ", 0 PLIO, 0 PL LUT!)\n";
         ss << "class OrbitAieVecGrid_" << gid << " : public adf::graph {\npublic:\n";
-        ss << "  adf::input_gmio  in0[" << t.cores << "];\n";
-        ss << "  adf::input_gmio  in1[" << t.cores << "];\n";
-        ss << "  adf::output_gmio out0[" << t.cores << "];\n";
+        ss << "  adf::input_gmio  in0[" << gmioGroups << "];\n";
+        ss << "  adf::input_gmio  in1[" << gmioGroups << "];\n";
+        if (threeIn)
+          ss << "  adf::input_gmio  in2[" << gmioGroups << "];\n";
+        ss << "  adf::output_gmio out0[" << gmioGroups << "];\n";
+        if (fanout > 1) {
+          ss << "  adf::shared_buffer<bfloat16> mt_in0[" << gmioGroups << "];\n";
+          ss << "  adf::shared_buffer<bfloat16> mt_in1[" << gmioGroups << "];\n";
+          if (threeIn)
+            ss << "  adf::shared_buffer<bfloat16> mt_in2[" << gmioGroups << "];\n";
+          ss << "  adf::shared_buffer<bfloat16> mt_out0[" << gmioGroups << "];\n";
+        }
         ss << "  adf::kernel      k[" << t.cores << "];\n\n";
         ss << "  OrbitAieVecGrid_" << gid << "() {\n";
-        ss << "    for (int c = 0; c < " << t.cores << "; ++c) {\n";
-        ss << "      in0[c]  = adf::input_gmio::create(\"" << vid
-           << "_in0_\" + std::to_string(c), 64, 1000);\n";
-        ss << "      in1[c]  = adf::input_gmio::create(\"" << vid
-           << "_in1_\" + std::to_string(c), 64, 1000);\n";
-        ss << "      out0[c] = adf::output_gmio::create(\"" << vid
-           << "_out0_\" + std::to_string(c), 64, 1000);\n";
-        ss << "      k[c] = adf::kernel::create(" << fn << ");\n";
-        ss << "      adf::source(k[c]) = \"aie_nonlinear_kernels.cc\";\n";
-        ss << "      adf::runtime<ratio>(k[c]) = 0.85;\n";
-        ss << "      adf::connect(in0[c].out[0], k[c].in[0]);\n";
-        ss << "      adf::connect(in1[c].out[0], k[c].in[1]);\n";
-        ss << "      adf::connect(k[c].out[0], out0[c].in[0]);\n";
-        ss << "    }\n  }\n};\n\n";
+        ss << "    for (int g = 0; g < " << gmioGroups << "; ++g) {\n";
+        ss << "      in0[g]  = adf::input_gmio::create(\"" << vid
+           << "_in0_\" + std::to_string(g), 64, 1000);\n";
+        ss << "      in1[g]  = adf::input_gmio::create(\"" << vid
+           << "_in1_\" + std::to_string(g), 64, 1000);\n";
+        if (threeIn)
+          ss << "      in2[g]  = adf::input_gmio::create(\"" << vid
+             << "_in2_\" + std::to_string(g), 64, 1000);\n";
+        ss << "      out0[g] = adf::output_gmio::create(\"" << vid
+           << "_out0_\" + std::to_string(g), 64, 1000);\n";
+        if (fanout > 1) {
+          ss << "      mt_in0[g]  = adf::shared_buffer<bfloat16>::create({"
+             << (tileElems * fanout) << "}, 1, " << fanout << ");\n";
+          ss << "      mt_in1[g]  = adf::shared_buffer<bfloat16>::create({"
+             << (tileElems * fanout) << "}, 1, " << fanout << ");\n";
+          if (threeIn)
+            ss << "      mt_in2[g]  = adf::shared_buffer<bfloat16>::create({"
+               << (tileElems * fanout) << "}, 1, " << fanout << ");\n";
+          ss << "      mt_out0[g] = adf::shared_buffer<bfloat16>::create({"
+             << (tileElems * fanout) << "}, " << fanout << ", 1);\n";
+          ss << "      adf::write_access(mt_in0[g].in[0]) = adf::tiling({.buffer_dimension={"
+             << (tileElems * fanout) << "}, .tiling_dimension={"
+             << (tileElems * fanout) << "}, .offset={0}});\n";
+          ss << "      adf::write_access(mt_in1[g].in[0]) = adf::tiling({.buffer_dimension={"
+             << (tileElems * fanout) << "}, .tiling_dimension={"
+             << (tileElems * fanout) << "}, .offset={0}});\n";
+          if (threeIn)
+            ss << "      adf::write_access(mt_in2[g].in[0]) = adf::tiling({.buffer_dimension={"
+               << (tileElems * fanout) << "}, .tiling_dimension={"
+               << (tileElems * fanout) << "}, .offset={0}});\n";
+          ss << "      adf::read_access(mt_out0[g].out[0]) = adf::tiling({.buffer_dimension={"
+             << (tileElems * fanout) << "}, .tiling_dimension={"
+             << (tileElems * fanout) << "}, .offset={0}});\n";
+          ss << "      adf::connect(in0[g].out[0], mt_in0[g].in[0]);\n";
+          ss << "      adf::connect(in1[g].out[0], mt_in1[g].in[0]);\n";
+          if (threeIn)
+            ss << "      adf::connect(in2[g].out[0], mt_in2[g].in[0]);\n";
+          ss << "      adf::connect(mt_out0[g].out[0], out0[g].in[0]);\n";
+        }
+        ss << "      for (int f = 0; f < " << fanout << "; ++f) {\n";
+        ss << "        int c = g * " << fanout << " + f;\n";
+        ss << "        k[c] = adf::kernel::create(" << fn << ");\n";
+        ss << "        adf::source(k[c]) = \"aie_nonlinear_kernels.cc\";\n";
+        ss << "        adf::runtime<ratio>(k[c]) = 0.85;\n";
+        if (fanout == 1) {
+          ss << "        adf::connect(in0[g].out[0], k[c].in[0]);\n";
+          ss << "        adf::connect(in1[g].out[0], k[c].in[1]);\n";
+          if (threeIn)
+            ss << "        adf::connect(in2[g].out[0], k[c].in[2]);\n";
+          ss << "        adf::connect(k[c].out[0], out0[g].in[0]);\n";
+        } else {
+          ss << "        adf::read_access(mt_in0[g].out[f]) = adf::tiling({.buffer_dimension={"
+             << (tileElems * fanout) << "}, .tiling_dimension={" << tileElems
+             << "}, .offset={f * " << tileElems << "}});\n";
+          ss << "        adf::read_access(mt_in1[g].out[f]) = adf::tiling({.buffer_dimension={"
+             << (tileElems * fanout) << "}, .tiling_dimension={" << tileElems
+             << "}, .offset={f * " << tileElems << "}});\n";
+          if (threeIn)
+            ss << "        adf::read_access(mt_in2[g].out[f]) = adf::tiling({.buffer_dimension={"
+               << (tileElems * fanout) << "}, .tiling_dimension={" << tileElems
+               << "}, .offset={f * " << tileElems << "}});\n";
+          ss << "        adf::write_access(mt_out0[g].in[f]) = adf::tiling({.buffer_dimension={"
+             << (tileElems * fanout) << "}, .tiling_dimension={" << tileElems
+             << "}, .offset={f * " << tileElems << "}});\n";
+          ss << "        adf::connect(mt_in0[g].out[f], k[c].in[0]);\n";
+          ss << "        adf::connect(mt_in1[g].out[f], k[c].in[1]);\n";
+          if (threeIn)
+            ss << "        adf::connect(mt_in2[g].out[f], k[c].in[2]);\n";
+          ss << "        adf::connect(k[c].out[0], mt_out0[g].in[f]);\n";
+        }
+        if (threeIn) {
+          ss << "        adf::single_buffer(k[c].in[0]);\n";
+          ss << "        adf::single_buffer(k[c].in[1]);\n";
+          ss << "        adf::single_buffer(k[c].in[2]);\n";
+          ss << "        adf::single_buffer(k[c].out[0]);\n";
+        }
+        ss << "      }\n    }\n  }\n};\n\n";
         continue;
       }
       int gid = gemmIdx++;
@@ -296,7 +425,7 @@ bool orbit::taskflow::emitVEK280Project(
          << "            \"data/\" + pfx + \"out_c\" + mpfx + std::to_string(n) + \".txt\");\n";
       ss << "        for (int s = 0; s < " << t.kStages << "; ++s) {\n";
       if (t.kStages == 1) {
-        ss << "          k[mg][s][n] = adf::kernel::create(aie_bf16_gemm_kfirst);\n";
+        ss << "          k[mg][s][n] = adf::kernel::create(aie_bf16_gemm_single);\n";
       } else {
         ss << "          if (s == 0) { k[mg][s][n] = adf::kernel::create(aie_bf16_gemm_kfirst); }\n";
         ss << "          else if (s < " << (t.kStages - 1) << ") { k[mg][s][n] = adf::kernel::create(aie_bf16_gemm_kmid); }\n";
@@ -477,11 +606,34 @@ bool orbit::taskflow::emitVEK280Project(
   // Qwen2.5-3B-Instruct on live VEK280 silicon using the exact searched sub-grid config!
   {
     int numGrids = 0, g0Lanes = 8, g1Lanes = 0;
+    int rmsnormCores = 0, swigluCores = 0, ropeCores = 0, attnCores = 0;
+    int rmsnormFanout = 1, swigluFanout = 1, ropeFanout = 1, attnFanout = 1;
+    std::string rmsnormGraph, swigluGraph, ropeGraph, attnGraph;
     for (const auto &t : tasks) {
       if (t.domain == "aie.array" && t.isGemm) {
         if (numGrids == 0) g0Lanes = t.nLanes;
         else if (numGrids == 1) g1Lanes = t.nLanes;
         numGrids++;
+      } else if (t.domain == "aie.array" && !t.isGemm) {
+        std::string fn = vectorKernelFn(t.taskId);
+        std::string gname = "g_vec_" + sanitizeIdent(t.taskId);
+        if (fn == "aie_bf16_rmsnorm_v1" && rmsnormCores == 0) {
+          rmsnormCores = t.cores;
+          rmsnormFanout = std::max(1, t.fanout);
+          rmsnormGraph = gname;
+        } else if (fn == "aie_bf16_swiglu_v1" && swigluCores == 0) {
+          swigluCores = t.cores;
+          swigluFanout = std::max(1, t.fanout);
+          swigluGraph = gname;
+        } else if (fn == "aie_bf16_rope_v1" && ropeCores == 0) {
+          ropeCores = t.cores;
+          ropeFanout = std::max(1, t.fanout);
+          ropeGraph = gname;
+        } else if (fn == "aie_bf16_gqa_attn_v1" && attnCores == 0) {
+          attnCores = t.cores;
+          attnFanout = std::max(1, t.fanout);
+          attnGraph = gname;
+        }
       }
     }
     std::ostringstream ss;
@@ -489,7 +641,8 @@ bool orbit::taskflow::emitVEK280Project(
        << "// Driven 100% by ORBIT's searched schedule in generated_host_schedule.h:\n"
        << "//   Sub-grids: " << numGrids << " (g0_lanes=" << g0Lanes
        << ", g1_lanes=" << g1Lanes << ") | AIE cores: " << totalAieCores
-       << "/304 | In-PLIOs: " << totalInPlios128 << "/56\n"
+       << "/" << archMaxCores << " | In-PLIOs: " << totalInPlios128 << "/"
+       << archMaxInPlios << "\n"
        << "#include \"generated_host_schedule.h\"\n\n"
        << "#ifdef ORBIT_VEK280_SILICON\n"
        << "#include \"orbit_vek280_runtime.hpp\"\n\n"
@@ -500,6 +653,18 @@ bool orbit::taskflow::emitVEK280Project(
        << "  cfg.g1_lanes = " << g1Lanes << ";\n"
        << "  cfg.total_cores = orbit::vek280_gen::kTotalAieCores;\n"
        << "  cfg.total_in_plios = orbit::vek280_gen::kTotalInPlios128;\n"
+       << "  cfg.vec_rmsnorm_cores = " << rmsnormCores << ";\n"
+       << "  cfg.vec_rmsnorm_fanout = " << rmsnormFanout << ";\n"
+       << "  cfg.vec_swiglu_cores = " << swigluCores << ";\n"
+       << "  cfg.vec_swiglu_fanout = " << swigluFanout << ";\n"
+       << "  cfg.vec_rope_cores = " << ropeCores << ";\n"
+       << "  cfg.vec_rope_fanout = " << ropeFanout << ";\n"
+       << "  cfg.vec_attn_cores = " << attnCores << ";\n"
+       << "  cfg.vec_attn_fanout = " << attnFanout << ";\n"
+       << "  cfg.vec_rmsnorm_graph = \"" << rmsnormGraph << "\";\n"
+       << "  cfg.vec_swiglu_graph = \"" << swigluGraph << "\";\n"
+       << "  cfg.vec_rope_graph = \"" << ropeGraph << "\";\n"
+       << "  cfg.vec_attn_graph = \"" << attnGraph << "\";\n"
        << "  // Per-op dual-grid dispatch derived from ORBIT's launch-cost threshold:\n"
        << "  cfg.dual_qkv = false;\n"
        << "  cfg.dual_o = false;\n"
@@ -511,9 +676,11 @@ bool orbit::taskflow::emitVEK280Project(
        << "#else\n"
        << "#include <cstdio>\n"
        << "int main() {\n"
-       << "  std::printf(\"[ORBIT-VEK280-AUTO] grids=%d g0_lanes=%d g1_lanes=%d cores=%d/304 in_plio=%d/56\\n\",\n"
+       << "  std::printf(\"[ORBIT-VEK280-AUTO] grids=%d g0_lanes=%d g1_lanes=%d vec(rms=%d,swiglu=%d,attn=%d) cores=%d/%d in_plio=%d/%d\\n\",\n"
        << "              " << numGrids << ", " << g0Lanes << ", " << g1Lanes
-       << ", orbit::vek280_gen::kTotalAieCores, orbit::vek280_gen::kTotalInPlios128);\n"
+       << ", " << rmsnormCores << ", " << swigluCores << ", " << attnCores
+       << ", orbit::vek280_gen::kTotalAieCores, " << archMaxCores
+       << ", orbit::vek280_gen::kTotalInPlios128, " << archMaxInPlios << ");\n"
        << "  return 0;\n"
        << "}\n"
        << "#endif\n";

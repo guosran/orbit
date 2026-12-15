@@ -2,14 +2,17 @@
 #include <adf.h>
 #include <aie_api/aie.hpp>
 
-// ORBIT VEK280 Reusable AIE-ML Non-Linear Kernel Primitives
+// ORBIT VEK280 Reusable AIE-ML Non-Linear & Attention Kernel Primitives
 //   - Pluggable with `taskflow-opt --emit-vek280` generated_aie_graph.h
 //   - PL stays 100% focused on Layout / Q4_G32 Dequant / URAM Cache;
-//     idle AIE-ML cores (272 free on xcve2802) execute RMSNorm / SwiGLU / GQA.
+//     idle AIE-ML cores (256+ free on xcve2802) execute RMSNorm / SwiGLU / RoPE / GQA Attention
+//     over zero-PLIO GMIO + MemTile channels.
 
-static constexpr int ORBIT_RMSNORM_LEN = 2048; // Qwen2.5-3B hidden_size
-static constexpr int ORBIT_SWIGLU_TILE = 256;  // 11008 = 43 x 256 (zero pad)
-static constexpr int ORBIT_ATTN_HEAD_DIM = 128;
+static constexpr int ORBIT_RMSNORM_LEN = 2048;   // Qwen2.5-3B hidden_size
+static constexpr int ORBIT_SWIGLU_TILE = 256;    // 11008 = 43 x 256 (zero pad)
+static constexpr int ORBIT_ATTN_HEAD_DIM = 128;  // Qwen2.5-3B head_dim
+static constexpr int ORBIT_ATTN_SEQ_TILE = 32;   // Prefill causal attention tile (32x128 = 8KB)
+static constexpr int ORBIT_ATTN_TILE_ELEMS = ORBIT_ATTN_SEQ_TILE * ORBIT_ATTN_HEAD_DIM;
 
 // 1. Native AIE-ML BF16 RMSNorm: y = x * rsqrt(mean(x^2) + eps) * gamma
 void aie_bf16_rmsnorm_v1(
@@ -23,8 +26,18 @@ void aie_bf16_swiglu_v1(
     adf::input_buffer<bfloat16, adf::extents<ORBIT_SWIGLU_TILE>> &__restrict inUp,
     adf::output_buffer<bfloat16, adf::extents<ORBIT_SWIGLU_TILE>> &__restrict outY);
 
-// 3. Native AIE-ML BF16 Attention Head Vector Norm / Softmax-Scale Primitive
+// 3. Native AIE-ML BF16 Rotary Position Embedding (RoPE, NeoX half-split layout):
+//    inCosSin[0..63] = cos(pos, d), inCosSin[64..127] = sin(pos, d)
+void aie_bf16_rope_v1(
+    adf::input_buffer<bfloat16, adf::extents<ORBIT_ATTN_HEAD_DIM>> &__restrict inX,
+    adf::input_buffer<bfloat16, adf::extents<ORBIT_ATTN_HEAD_DIM>> &__restrict inCosSin,
+    adf::output_buffer<bfloat16, adf::extents<ORBIT_ATTN_HEAD_DIM>> &__restrict outY);
+
+// 4. Native AIE-ML BF16 Causal GQA Attention Tile (S=32, D=128):
+//    O = Softmax(CausalMask(Q * K^T / sqrt(128))) * V in FP32 accumulation
+//    Single-buffered L1 footprint: 4 x 8KB = 32KB (fits cleanly in 64KB L1 SRAM)
 void aie_bf16_gqa_attn_v1(
-    adf::input_buffer<bfloat16, adf::extents<ORBIT_ATTN_HEAD_DIM>> &__restrict inQ,
-    adf::input_buffer<bfloat16, adf::extents<ORBIT_ATTN_HEAD_DIM>> &__restrict inK,
-    adf::output_buffer<bfloat16, adf::extents<ORBIT_ATTN_HEAD_DIM>> &__restrict outS);
+    adf::input_buffer<bfloat16, adf::extents<ORBIT_ATTN_TILE_ELEMS>> &__restrict inQ,
+    adf::input_buffer<bfloat16, adf::extents<ORBIT_ATTN_TILE_ELEMS>> &__restrict inK,
+    adf::input_buffer<bfloat16, adf::extents<ORBIT_ATTN_TILE_ELEMS>> &__restrict inV,
+    adf::output_buffer<bfloat16, adf::extents<ORBIT_ATTN_TILE_ELEMS>> &__restrict outO);

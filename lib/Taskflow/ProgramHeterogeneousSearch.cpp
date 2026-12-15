@@ -838,8 +838,66 @@ HeterogeneousDomainSearchResult orbit::taskflow::searchHeterogeneousDomainMappin
 
 bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
     const llvm::json::Value &input, HeterogeneousDomainSearchProblem &problem,
-    std::string &error) {
+    std::string &error, const StaticConfig *target) {
   problem = {};
+  // Extract architecture-driven hardware parameters from target config (zero
+  // hardcoded board constants when a target architecture file is supplied).
+  int64_t archArrayCols = 38, archArrayRows = 8;
+  int64_t archMaxCores = 304, archMaxInPlios = 56;
+  int64_t archDdrChannels = 4, archPortsPerAxi = 8;
+  double archDdrGBs = 40.0, archDdrContention = 0.06;
+  double archPlioGBs = 4.8, archMemtileGBs = 38.4;
+  int64_t archMaxBroadcastPm = 4, archMaxMemtileFanout = 2;
+  if (target) {
+    if (target->arrayCols > 0)
+      archArrayCols = target->arrayCols;
+    if (target->arrayRows > 0)
+      archArrayRows = target->arrayRows;
+    for (const auto &d : target->domains) {
+      if (d.kind == "spatial_array") {
+        if (auto it = d.coordinates.find("cols"); it != d.coordinates.end() && it->second > 0)
+          archArrayCols = it->second;
+        if (auto it = d.coordinates.find("rows"); it != d.coordinates.end() && it->second > 0)
+          archArrayRows = it->second;
+      }
+    }
+    for (const auto &r : target->resources) {
+      if (r.id == "aie_ml_cores" && r.capacity > 0)
+        archMaxCores = r.capacity;
+      if (r.id == "aie_in_plio_128b" && r.capacity > 0)
+        archMaxInPlios = r.capacity;
+    }
+    for (const auto &m : target->memories) {
+      if (m.kind.find("ddr") != std::string::npos ||
+          m.kind.find("lpddr") != std::string::npos ||
+          m.kind.find("dram") != std::string::npos) {
+        if (m.physicalChannels > 0)
+          archDdrChannels = m.physicalChannels;
+        if (m.bandwidthBytesPerMs > 0.0)
+          archDdrGBs = m.bandwidthBytesPerMs / 1e6;
+        if (m.contentionPenaltyPerExtraPort > 0.0)
+          archDdrContention = m.contentionPenaltyPerExtraPort;
+      }
+      if (m.kind.find("memtile") != std::string::npos &&
+          m.bandwidthBytesPerMs > 0.0) {
+        archMemtileGBs = m.bandwidthBytesPerMs / 1e6;
+      }
+    }
+    for (const auto &l : target->links) {
+      if (l.id == "pl_to_aie_plio") {
+        if (l.bandwidthBytesPerMs > 0.0)
+          archPlioGBs = l.bandwidthBytesPerMs / 1e6;
+        if (l.commMode == "broadcast" && l.maxFanout > 0)
+          archMaxBroadcastPm = l.maxFanout;
+        if (l.portsPerChannel > 0)
+          archPortsPerAxi = l.portsPerChannel;
+      }
+      if (l.id == "memtile_to_l1_broadcast" && l.commMode == "broadcast" &&
+          l.maxFanout > 0) {
+        archMaxMemtileFanout = std::min<int64_t>(l.maxFanout, 2);
+      }
+    }
+  }
   auto *obj = input.getAsObject();
   if (!obj)
     return fail(error, "problem JSON must be an object");
@@ -920,26 +978,30 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
         int64_t baseM = aieAuto->getInteger("base_m_tile").value_or(32);
         int64_t baseK = aieAuto->getInteger("base_k_tile").value_or(64);
         int64_t baseN = aieAuto->getInteger("base_n_tile").value_or(32);
-        int64_t maxRows = aieAuto->getInteger("max_rows").value_or(8);
-        int64_t maxCols = aieAuto->getInteger("max_cols").value_or(38);
+        int64_t maxRows = aieAuto->getInteger("max_rows").value_or(archArrayRows);
+        int64_t maxCols = aieAuto->getInteger("max_cols").value_or(archArrayCols);
         double coreGflops =
             aieAuto->getNumber("core_sustained_gflops").value_or(300.0);
-        double plioGBs = aieAuto->getNumber("plio_gbs").value_or(4.8);
-        double ddrGBs = aieAuto->getNumber("ddr_bw_gbs").value_or(40.0);
+        double plioGBs = aieAuto->getNumber("plio_gbs").value_or(archPlioGBs);
+        double ddrGBs = aieAuto->getNumber("ddr_bw_gbs").value_or(archDdrGBs);
         double wgtBytes = aieAuto->getNumber("weight_bytes")
                               .value_or(double(K) * double(N) * 9.0 / 16.0);
         std::vector<int64_t> kcList = {1, 2, 4, 8};
         std::vector<int64_t> npList = {1, 2, 4, 6, 8, 12, 16};
-        std::vector<int64_t> pmList = {1, 2, 3, 4};
-        std::vector<int64_t> fanoutList = {1, 2};
+        std::vector<int64_t> pmList;
+        for (int64_t p = 1; p <= archMaxBroadcastPm; ++p)
+          pmList.push_back(p);
+        std::vector<int64_t> fanoutList = {1};
+        if (archMaxMemtileFanout >= 2)
+          fanoutList.push_back(2);
         double launchBaseMs =
             aieAuto->getNumber("xrt_launch_ms").value_or(0.046);
         int64_t ddrChannels =
-            aieAuto->getInteger("ddr_channels").value_or(4);
+            aieAuto->getInteger("ddr_channels").value_or(archDdrChannels);
         int64_t maxInPlios =
-            aieAuto->getInteger("max_in_plio_128b").value_or(56);
+            aieAuto->getInteger("max_in_plio_128b").value_or(archMaxInPlios);
         int64_t maxCores =
-            aieAuto->getInteger("max_aie_cores").value_or(304);
+            aieAuto->getInteger("max_aie_cores").value_or(archMaxCores);
         if (auto *arr = aieAuto->getArray("k_cascade_choices")) {
           kcList.clear();
           for (const auto &v : *arr)
@@ -1011,11 +1073,15 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
                 // 4x 512b AXI weight ports (32 wgt PLIOs) saturate VEK280's 4 LPDDR4
                 // channels 1:1; >4 AXI ports contend on the same 4 channels (~6% penalty)
                 // and require host output concatenation on M=1 decode.
-                int64_t wgtAxiPorts = std::max<int64_t>(1, (wgtPlios + 7) / 8);
+                int64_t wgtAxiPorts =
+                    std::max<int64_t>(1, (wgtPlios + archPortsPerAxi - 1) /
+                                             archPortsPerAxi);
                 double portScale = std::min(1.0, double(wgtAxiPorts) / double(ddrChannels));
                 double contention =
                     (wgtAxiPorts > ddrChannels)
-                        ? (1.0 - 0.06 * double(wgtAxiPorts - ddrChannels) / double(ddrChannels))
+                        ? (1.0 - archDdrContention *
+                                     double(wgtAxiPorts - ddrChannels) /
+                                     double(ddrChannels))
                         : 1.0;
                 double effDdrGBs =
                     std::max(8.0, ddrGBs * (0.45 + 0.55 * portScale) * contention);
@@ -1052,7 +1118,8 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
         double singleCoreMs =
             aieAuto->getNumber("single_core_ms").value_or(0.5);
         int64_t payloadBytes = aieAuto->getInteger("payload_bytes").value_or(0);
-        double memtileGBs = aieAuto->getNumber("memtile_bw_gbs").value_or(38.4);
+        double memtileGBs =
+            aieAuto->getNumber("memtile_bw_gbs").value_or(archMemtileGBs);
         int64_t maxUnits = aieAuto->getInteger("max_parallel_units").value_or(32);
         std::vector<int64_t> coreChoices = {1, 2, 4, 8, 12, 16, 24, 32};
         if (auto *arr = aieAuto->getArray("core_choices")) {
@@ -1061,24 +1128,71 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
             if (auto x = v.getAsInteger(); x && *x > 0)
               coreChoices.push_back(*x);
         }
+        bool isThreeInVec = (tid->str().find("attn") != std::string::npos ||
+                             tid->str().find("gqa") != std::string::npos);
+        int64_t inGmioPerCore = isThreeInVec ? 3 : 2;
+        int64_t outGmioPerCore = 1;
+        int64_t archMaxInGmio = 0, archMaxOutGmio = 0;
+        int64_t archVecMemtileFanout = 1;
+        if (target) {
+          for (const auto &r : target->resources) {
+            if (r.id == "aie_in_gmio_channels" && r.capacity > 0)
+              archMaxInGmio = r.capacity;
+            if (r.id == "aie_out_gmio_channels" && r.capacity > 0)
+              archMaxOutGmio = r.capacity;
+          }
+          for (const auto &l : target->links) {
+            if (l.id == "memtile_to_l1_broadcast" &&
+                l.commMode == "broadcast" && l.maxFanout > 1) {
+              archVecMemtileFanout = std::max(archVecMemtileFanout, l.maxFanout);
+            }
+          }
+        }
+        std::vector<int64_t> vecFanoutChoices = {1};
+        for (int64_t f : {2, 4}) {
+          if (f <= archVecMemtileFanout)
+            vecFanoutChoices.push_back(f);
+        }
         for (int64_t cores : coreChoices) {
           if (cores > maxUnits)
             continue;
-          double tComp = singleCoreMs / double(cores);
-          double tMem = (payloadBytes > 0 && memtileGBs > 0.0)
-                            ? (double(payloadBytes) / (memtileGBs * 1e6))
-                            : 0.0;
-          double tSync = 0.001 * std::log2(double(cores) + 1.0);
-          HeterogeneousDomainTaskCandidate c;
-          c.candidateId = tid->str() + "_aie_" + std::to_string(cores) + "c";
-          c.spec.id = tid->str();
-          c.spec.domain = dom;
-          c.spec.resource = res->str();
-          c.spec.memory = mem->str();
-          c.spec.computeMs = std::max(tComp, tMem) + tSync;
-          // Pure AIE-ML compute connected via MemTile: 0 PLIO, 0 PL LUT!
-          c.spec.staticResourceDemands = {{"aie_ml_cores", cores}};
-          generated.push_back(std::move(c));
+          for (int64_t fanout : vecFanoutChoices) {
+            if (fanout > 1 && (cores < fanout || cores % fanout != 0))
+              continue;
+            // MemTile 1-to-F broadcast/scatter shares 1 Shim GMIO across F cores
+            int64_t gmioGroups = cores / fanout;
+            int64_t inGmio = gmioGroups * inGmioPerCore;
+            int64_t outGmio = gmioGroups * outGmioPerCore;
+            if (archMaxInGmio > 0 && inGmio > archMaxInGmio)
+              continue;
+            if (archMaxOutGmio > 0 && outGmio > archMaxOutGmio)
+              continue;
+            double tComp = singleCoreMs / double(cores);
+            // MemTile fanout shares GMIO bandwidth across F cores (small staging overhead)
+            double effMemtileGBs =
+                (fanout > 1) ? (memtileGBs / std::sqrt(double(fanout))) : memtileGBs;
+            double tMem = (payloadBytes > 0 && effMemtileGBs > 0.0)
+                              ? (double(payloadBytes) / (effMemtileGBs * 1e6))
+                              : 0.0;
+            double tSync = 0.001 * std::log2(double(cores) + 1.0) +
+                           (fanout > 1 ? 0.003 * double(fanout - 1) : 0.0);
+            HeterogeneousDomainTaskCandidate c;
+            c.candidateId = tid->str() + "_aie_" + std::to_string(cores) + "c" +
+                            (fanout > 1 ? ("_f" + std::to_string(fanout)) : "");
+            c.spec.id = tid->str();
+            c.spec.domain = dom;
+            c.spec.resource = res->str();
+            c.spec.memory = mem->str();
+            c.spec.computeMs = std::max(tComp, tMem) + tSync;
+            // Pure AIE-ML compute connected via GMIO/MemTile: 0 PLIO, 0 PL LUT,
+            // constrained by exact Shim GMIO channel budget from architecture file!
+            c.spec.staticResourceDemands = {{"aie_ml_cores", cores}};
+            if (archMaxInGmio > 0)
+              c.spec.staticResourceDemands["aie_in_gmio_channels"] = inGmio;
+            if (archMaxOutGmio > 0)
+              c.spec.staticResourceDemands["aie_out_gmio_channels"] = outGmio;
+            generated.push_back(std::move(c));
+          }
         }
       } else {
         return fail(error, "unknown aie_2d_auto op_kind: " + kind->str());
@@ -1106,21 +1220,29 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
         }
         return strict;
       };
+      std::vector<bool> keep(generated.size(), true);
       for (size_t gi = 0; gi < generated.size(); ++gi) {
-        bool domByOther = false;
         for (size_t gj = 0; gj < generated.size(); ++gj) {
           if (gi != gj && dominates(generated[gj], generated[gi])) {
-            domByOther = true;
+            keep[gi] = false;
             break;
           }
         }
-        if (!domByOther)
+      }
+      for (size_t gi = 0; gi < generated.size(); ++gi) {
+        if (keep[gi])
           row.push_back(std::move(generated[gi]));
       }
     }
 
     if (row.empty())
       return fail(error, "task " + tid->str() + " has no candidates");
+    std::stable_sort(
+        row.begin(), row.end(),
+        [](const HeterogeneousDomainTaskCandidate &a,
+           const HeterogeneousDomainTaskCandidate &b) {
+          return a.spec.computeMs < b.spec.computeMs;
+        });
     problem.taskCandidates.push_back(std::move(row));
   }
 

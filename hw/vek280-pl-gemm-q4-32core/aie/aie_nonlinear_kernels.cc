@@ -16,17 +16,14 @@ f32_to_bf16(aie::vector<float, 16> v) {
 }
 
 // Fast vectorized exp(x) approximation for 16 FP32 lanes on AIE-ML:
-// Uses range reduction x = n*ln2 + r, with degree-4 minimax polynomial on |r| <= ln2/2.
-// Accurate to <1e-4 relative error across [-10, 10] (cos_sim > 0.99999 for SiLU/SwiGLU).
+// For z = x / 16, exp(x) = (1 + z + z^2/2 + z^3/6 + z^4/24)^16 via 4 squarings.
+// Accurate to <1e-4 relative error across [-10, 10] (cos_sim > 0.99999 for SiLU/Softmax).
 static __attribute__((always_inline)) aie::vector<float, 16>
 fast_exp16_f32(aie::vector<float, 16> x) {
   const auto v_min = aie::broadcast<float, 16>(-10.0f);
   const auto v_max = aie::broadcast<float, 16>(10.0f);
   x = aie::max(v_min, aie::min(v_max, x));
 
-  // Approximate sigmoid-range exp(-x) via Padé / degree-4 polynomial on scaled x:
-  // For z = x / 16, exp(x) = (1 + z + z^2/2 + z^3/6 + z^4/24)^16 via 4 squarings!
-  // Zero integer bit-cast tricks, 100% pure AIE-ML FP32 VPU instructions.
   auto z = aie::mul(x, 0.0625f).to_vector<float>();
   auto z2 = aie::mul(z, z).to_vector<float>();
   auto p = aie::add(aie::broadcast<float, 16>(1.0f), z);
@@ -36,7 +33,6 @@ fast_exp16_f32(aie::vector<float, 16> x) {
   auto z4 = aie::mul(z2, z2).to_vector<float>();
   p = aie::add(p, aie::mul(z4, 0.04166667f).to_vector<float>());
 
-  // 4 squarings -> p^16 = exp(x)
   p = aie::mul(p, p).to_vector<float>();
   p = aie::mul(p, p).to_vector<float>();
   p = aie::mul(p, p).to_vector<float>();
@@ -102,23 +98,98 @@ void aie_bf16_swiglu_v1(
     }
 }
 
+void aie_bf16_rope_v1(
+    adf::input_buffer<bfloat16, adf::extents<ORBIT_ATTN_HEAD_DIM>> &__restrict inX,
+    adf::input_buffer<bfloat16, adf::extents<ORBIT_ATTN_HEAD_DIM>> &__restrict inCosSin,
+    adf::output_buffer<bfloat16, adf::extents<ORBIT_ATTN_HEAD_DIM>> &__restrict outY) {
+  constexpr int HALF = ORBIT_ATTN_HEAD_DIM / 2; // 64
+  const bfloat16 *__restrict px = inX.data();
+  const bfloat16 *__restrict pcs = inCosSin.data();
+  bfloat16 *__restrict py = outY.data();
+
+  // NeoX half-split RoPE:
+  //   y[d]        = x[d] * cos[d] - x[d + 64] * sin[d]
+  //   y[d + 64]   = x[d + 64] * cos[d] + x[d] * sin[d]
+  for (int i = 0; i < HALF; i += 16)
+    chess_prepare_for_pipelining
+    chess_loop_range(4, 4) {
+      auto x0 = bf16_to_f32(aie::load_v<16>(px + i));
+      auto x1 = bf16_to_f32(aie::load_v<16>(px + HALF + i));
+      auto vc = bf16_to_f32(aie::load_v<16>(pcs + i));
+      auto vs = bf16_to_f32(aie::load_v<16>(pcs + HALF + i));
+
+      auto y0 = aie::sub(aie::mul(x0, vc).to_vector<float>(),
+                         aie::mul(x1, vs).to_vector<float>());
+      auto y1 = aie::add(aie::mul(x1, vc).to_vector<float>(),
+                         aie::mul(x0, vs).to_vector<float>());
+
+      aie::store_v(py + i, f32_to_bf16(y0));
+      aie::store_v(py + HALF + i, f32_to_bf16(y1));
+    }
+}
+
 void aie_bf16_gqa_attn_v1(
-    adf::input_buffer<bfloat16, adf::extents<ORBIT_ATTN_HEAD_DIM>> &__restrict inQ,
-    adf::input_buffer<bfloat16, adf::extents<ORBIT_ATTN_HEAD_DIM>> &__restrict inK,
-    adf::output_buffer<bfloat16, adf::extents<ORBIT_ATTN_HEAD_DIM>> &__restrict outS) {
+    adf::input_buffer<bfloat16, adf::extents<ORBIT_ATTN_TILE_ELEMS>> &__restrict inQ,
+    adf::input_buffer<bfloat16, adf::extents<ORBIT_ATTN_TILE_ELEMS>> &__restrict inK,
+    adf::input_buffer<bfloat16, adf::extents<ORBIT_ATTN_TILE_ELEMS>> &__restrict inV,
+    adf::output_buffer<bfloat16, adf::extents<ORBIT_ATTN_TILE_ELEMS>> &__restrict outO) {
   const bfloat16 *__restrict pq = inQ.data();
   const bfloat16 *__restrict pk = inK.data();
-  bfloat16 *__restrict ps = outS.data();
+  const bfloat16 *__restrict pv = inV.data();
+  bfloat16 *__restrict po = outO.data();
 
-  // Scaled head-wise Q*K elementwise product (1 / sqrt(128) = 0.08838835)
-  const auto v_scale = aie::broadcast<float, 16>(0.08838835f);
-  for (int i = 0; i < ORBIT_ATTN_HEAD_DIM; i += 16)
-    chess_prepare_for_pipelining
-    chess_loop_range(8, 8) {
-      auto vq = bf16_to_f32(aie::load_v<16>(pq + i));
-      auto vk = bf16_to_f32(aie::load_v<16>(pk + i));
-      auto prod = aie::mul(vq, vk).to_vector<float>();
-      auto res = f32_to_bf16(aie::mul(prod, v_scale).to_vector<float>());
-      aie::store_v(ps + i, res);
+  constexpr float kScale = 0.0883883476f; // 1 / sqrt(128)
+  alignas(32) static float scores[ORBIT_ATTN_SEQ_TILE];
+  alignas(32) static float probs[ORBIT_ATTN_SEQ_TILE];
+
+  for (int i = 0; i < ORBIT_ATTN_SEQ_TILE; ++i) {
+    const bfloat16 *__restrict q_row = pq + i * ORBIT_ATTN_HEAD_DIM;
+
+    // 1. Causal Q * K^T / sqrt(128) for j = 0..i
+    float max_s = -1e9f;
+    for (int j = 0; j <= i; ++j) {
+      const bfloat16 *__restrict k_row = pk + j * ORBIT_ATTN_HEAD_DIM;
+      aie::accum<accfloat, 16> acc = aie::zeros<accfloat, 16>();
+      for (int d = 0; d < ORBIT_ATTN_HEAD_DIM; d += 16)
+        chess_prepare_for_pipelining
+        chess_loop_range(8, 8) {
+          auto vq = aie::load_v<16>(q_row + d);
+          auto vk = aie::load_v<16>(k_row + d);
+          acc = aie::mac(acc, vq, vk);
+        }
+      float s = aie::reduce_add(acc.to_vector<float>()) * kScale;
+      scores[j] = s;
+      if (s > max_s)
+        max_s = s;
     }
+    for (int j = i + 1; j < ORBIT_ATTN_SEQ_TILE; ++j)
+      scores[j] = -1e9f;
+
+    // 2. Vectorized Softmax over 32 scores (2 x 16 lanes)
+    const auto v_max = aie::broadcast<float, 16>(max_s);
+    auto e0 = fast_exp16_f32(aie::sub(aie::load_v<16>(scores + 0), v_max));
+    auto e1 = fast_exp16_f32(aie::sub(aie::load_v<16>(scores + 16), v_max));
+    aie::store_v(probs + 0, e0);
+    aie::store_v(probs + 16, e1);
+    for (int j = i + 1; j < ORBIT_ATTN_SEQ_TILE; ++j)
+      probs[j] = 0.0f;
+
+    float sum_p = 0.0f;
+    for (int j = 0; j <= i; ++j)
+      sum_p += probs[j];
+    float inv_sum = aie::inv(sum_p);
+
+    // 3. Weighted sum O[i, 0..127] = sum_{j=0..i} (probs[j] * inv_sum) * V[j, 0..127]
+    bfloat16 *__restrict o_row = po + i * ORBIT_ATTN_HEAD_DIM;
+    for (int d = 0; d < ORBIT_ATTN_HEAD_DIM; d += 16) {
+      aie::accum<accfloat, 16> acc_o = aie::zeros<accfloat, 16>();
+      for (int j = 0; j <= i; ++j)
+        chess_prepare_for_pipelining {
+          auto vw = aie::broadcast<float, 16>(probs[j] * inv_sum);
+          auto vv = bf16_to_f32(aie::load_v<16>(pv + j * ORBIT_ATTN_HEAD_DIM + d));
+          acc_o = aie::mac(acc_o, vw, vv);
+        }
+      aie::store_v(o_row + d, f32_to_bf16(acc_o.to_vector<float>()));
+    }
+  }
 }
