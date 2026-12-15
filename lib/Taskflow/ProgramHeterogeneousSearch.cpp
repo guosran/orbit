@@ -934,6 +934,8 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
         std::vector<int64_t> fanoutList = {1, 2};
         double launchBaseMs =
             aieAuto->getNumber("xrt_launch_ms").value_or(0.046);
+        int64_t ddrChannels =
+            aieAuto->getInteger("ddr_channels").value_or(4);
         int64_t maxInPlios =
             aieAuto->getInteger("max_in_plio_128b").value_or(56);
         int64_t maxCores =
@@ -1005,15 +1007,25 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
                 // Weight PLIOs are broadcast to all pm M-groups simultaneously:
                 double tPlio = (double(kEff) * double(nEff) * 2.0) /
                                (double(wgtPlios) * plioGBs * 1e6);
-                // Calibrated LPDDR4 bandwidth scales with weight ports up to DDR peak:
-                double portScale = std::min(1.0, double(wgtPlios) / 32.0);
-                double effDdrGBs = std::max(8.0, ddrGBs * (0.45 + 0.55 * portScale));
+                // Calibrated LPDDR4 bandwidth with physical ddr_channels contention:
+                // 4x 512b AXI weight ports (32 wgt PLIOs) saturate VEK280's 4 LPDDR4
+                // channels 1:1; >4 AXI ports contend on the same 4 channels (~6% penalty)
+                // and require host output concatenation on M=1 decode.
+                int64_t wgtAxiPorts = std::max<int64_t>(1, (wgtPlios + 7) / 8);
+                double portScale = std::min(1.0, double(wgtAxiPorts) / double(ddrChannels));
+                double contention =
+                    (wgtAxiPorts > ddrChannels)
+                        ? (1.0 - 0.06 * double(wgtAxiPorts - ddrChannels) / double(ddrChannels))
+                        : 1.0;
+                double effDdrGBs =
+                    std::max(8.0, ddrGBs * (0.45 + 0.55 * portScale) * contention);
                 double tDdr = wgtBytes / (effDdrGBs * 1e6);
-                // Cascade drain + MemTile fanout + XRT PL launch overhead:
+                // Cascade drain + MemTile fanout + XRT PL launch + dual-grid output concat:
                 double tOverhead = 0.002 * double(kc) +
                                    (fanout > 1 ? 0.004 * double(fanout) : 0.0);
-                int64_t numSubGrids = (wgtPlios > 32) ? 2 : 1;
-                double tLaunch = launchBaseMs * double(numSubGrids);
+                int64_t numSubGrids = (wgtAxiPorts > ddrChannels) ? 2 : 1;
+                double tLaunch = launchBaseMs * double(numSubGrids) +
+                                 (numSubGrids > 1 ? 0.018 : 0.0);
                 double ms = std::max({tCompute, tPlio, tDdr}) + tOverhead + tLaunch;
 
                 HeterogeneousDomainTaskCandidate c;
