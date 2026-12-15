@@ -216,15 +216,45 @@ bool orbit::taskflow::emitVEK280Project(
        << " | In-PLIOs (128b): " << totalInPlios128 << "/56"
        << " | Submissions/layer: " << result.bestEvaluation.submissionCount
        << "\n#pragma once\n#include <adf.h>\n#include <string>\n"
-       << "#include \"aie_bf16_gemm_v3.h\"\n\n";
+       << "#include \"aie_bf16_gemm_v3.h\"\n"
+       << "#include \"aie_nonlinear_kernels.h\"\n\n";
 
     int gemmIdx = 0;
-    std::vector<int> gemmTaskIndices;
+    int vecIdx = 0;
+    std::vector<std::string> vecGraphNames;
     for (size_t i = 0; i < tasks.size(); ++i) {
       const auto &t = tasks[i];
-      if (t.domain != "aie.array" || !t.isGemm)
+      if (t.domain != "aie.array")
         continue;
-      gemmTaskIndices.push_back(int(i));
+      if (!t.isGemm) {
+        std::string vid = sanitizeIdent(t.taskId);
+        std::string fn = vectorKernelFn(t.taskId);
+        int gid = vecIdx++;
+        vecGraphNames.push_back("g_vec_" + vid);
+        ss << "// Nonlinear AIE-ML vector sub-grid '" << t.taskId << "': "
+           << t.cores << " AIE-ML cores via native GMIO (0 PLIO, 0 PL LUT!)\n";
+        ss << "class OrbitAieVecGrid_" << gid << " : public adf::graph {\npublic:\n";
+        ss << "  adf::input_gmio  in0[" << t.cores << "];\n";
+        ss << "  adf::input_gmio  in1[" << t.cores << "];\n";
+        ss << "  adf::output_gmio out0[" << t.cores << "];\n";
+        ss << "  adf::kernel      k[" << t.cores << "];\n\n";
+        ss << "  OrbitAieVecGrid_" << gid << "() {\n";
+        ss << "    for (int c = 0; c < " << t.cores << "; ++c) {\n";
+        ss << "      in0[c]  = adf::input_gmio::create(\"" << vid
+           << "_in0_\" + std::to_string(c), 64, 1000);\n";
+        ss << "      in1[c]  = adf::input_gmio::create(\"" << vid
+           << "_in1_\" + std::to_string(c), 64, 1000);\n";
+        ss << "      out0[c] = adf::output_gmio::create(\"" << vid
+           << "_out0_\" + std::to_string(c), 64, 1000);\n";
+        ss << "      k[c] = adf::kernel::create(" << fn << ");\n";
+        ss << "      adf::source(k[c]) = \"aie_nonlinear_kernels.cc\";\n";
+        ss << "      adf::runtime<ratio>(k[c]) = 0.85;\n";
+        ss << "      adf::connect(in0[c].out[0], k[c].in[0]);\n";
+        ss << "      adf::connect(in1[c].out[0], k[c].in[1]);\n";
+        ss << "      adf::connect(k[c].out[0], out0[c].in[0]);\n";
+        ss << "    }\n  }\n};\n\n";
+        continue;
+      }
       int gid = gemmIdx++;
       int wgtLanes = std::max(1, t.nLanes / std::max(1, t.fanout));
       ss << "// Sub-grid g" << gid << " ('" << t.taskId << "'): pm=" << t.pmGroups
@@ -295,10 +325,15 @@ bool orbit::taskflow::emitVEK280Project(
         << "#include \"generated_aie_graph.h\"\n\n";
     for (int gid = 0; gid < gemmIdx; ++gid)
       cpp << "OrbitAieSubGrid_" << gid << " g" << gid << ";\n";
+    for (int vid = 0; vid < vecIdx; ++vid)
+      cpp << "OrbitAieVecGrid_" << vid << " " << vecGraphNames[vid] << ";\n";
     cpp << "\n#if defined(__AIESIM__) || defined(__X86SIM__)\n"
         << "int main() {\n";
     for (int gid = 0; gid < gemmIdx; ++gid)
       cpp << "  g" << gid << ".init(); g" << gid << ".run(1); g" << gid << ".end();\n";
+    for (int vid = 0; vid < vecIdx; ++vid)
+      cpp << "  " << vecGraphNames[vid] << ".init(); " << vecGraphNames[vid]
+          << ".run(1); " << vecGraphNames[vid] << ".end();\n";
     cpp << "  return 0;\n}\n#endif\n";
     if (!writeFileText(outputDir + "/generated_aie_graph.cpp", cpp.str(), error))
       return false;
