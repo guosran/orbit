@@ -45,7 +45,7 @@ def main():
     ap.add_argument("--port", type=int, default=19280)
     ap.add_argument("--weights", default=DEFAULT_WEIGHTS)
     ap.add_argument("--xclbin", default="/home/petalinux/orbit_vek280_auto.xclbin")
-    ap.add_argument("--exe", default="/home/petalinux/orbit_vek280_q4_32core/qwen_vek280_q4_48core_auto")
+    ap.add_argument("--exe", default="/home/petalinux/orbit_vek280_q4_32core/generated_e2e_runner")
     ap.add_argument("--max-tokens", type=int, default=128)
     ap.add_argument("--system", default="You are a concise, helpful assistant running on an AMD Versal VEK280 FPGA+AIE-ML.")
     args = ap.parse_args()
