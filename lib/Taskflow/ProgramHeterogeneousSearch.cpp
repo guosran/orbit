@@ -1134,6 +1134,7 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
         int64_t outGmioPerCore = 1;
         int64_t archMaxInGmio = 0, archMaxOutGmio = 0;
         int64_t archVecMemtileFanout = 1;
+        double gmioRoundtripLatMs = 0.0, gmioRoundtripBwBpMs = 0.0;
         if (target) {
           for (const auto &r : target->resources) {
             if (r.id == "aie_in_gmio_channels" && r.capacity > 0)
@@ -1146,8 +1147,15 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
                 l.commMode == "broadcast" && l.maxFanout > 1) {
               archVecMemtileFanout = std::max(archVecMemtileFanout, l.maxFanout);
             }
+            if (l.id == "ps_to_aie_gmio_hostpack") {
+              gmioRoundtripLatMs = l.latencyMs;
+              gmioRoundtripBwBpMs = l.bandwidthBytesPerMs;
+            }
           }
         }
+        double tGmioRoundtrip = gmioRoundtripLatMs;
+        if (payloadBytes > 0 && gmioRoundtripBwBpMs > 0.0)
+          tGmioRoundtrip += double(payloadBytes) / gmioRoundtripBwBpMs;
         std::vector<int64_t> vecFanoutChoices = {1};
         for (int64_t f : {2, 4}) {
           if (f <= archVecMemtileFanout)
@@ -1183,7 +1191,7 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
             c.spec.domain = dom;
             c.spec.resource = res->str();
             c.spec.memory = mem->str();
-            c.spec.computeMs = std::max(tComp, tMem) + tSync;
+            c.spec.computeMs = std::max(tComp, tMem) + tSync + tGmioRoundtrip;
             // Pure AIE-ML compute connected via GMIO/MemTile: 0 PLIO, 0 PL LUT,
             // constrained by exact Shim GMIO channel budget from architecture file!
             c.spec.staticResourceDemands = {{"aie_ml_cores", cores}};

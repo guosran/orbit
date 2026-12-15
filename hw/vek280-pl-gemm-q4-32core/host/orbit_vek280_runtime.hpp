@@ -996,13 +996,20 @@ struct Vek280EngineFlex48 {
         hw_cycles_acc += ptr_t0[1];
       }
       double t5 = now_ms();
+      if (assemble_c) {
+        // Sequential burst copy from uncached DMA BO into cached c_host avoids
+        // strided uncached-memory stalls in downstream NEON SwiGLU / residual add.
+        std::memcpy(c_host.data(), ptr_c0, size_t(valid_m) * w.N0 * sizeof(uint16_t));
+      }
+      double t6 = now_ms();
 
       t_sync_to_ms   += (t1 - t0);
       t_setarg_ms    += (t2 - t1);
       t_start_ms     += (t3 - t2);
       t_wait_ms      += (t4 - t3);
       t_sync_from_ms += (t5 - t4);
-      gemm_wall_ms   += (t5 - t0);
+      t_assemble_ms  += (t6 - t5);
+      gemm_wall_ms   += (t6 - t0);
       gemm_calls++;
       return;
     }
@@ -1366,9 +1373,9 @@ static int orbit_vek280_run_qwen(int argc, char **argv, const OrbitAutoGridConfi
         }
       }
 
-      // Fused SwiGLU (AIE-ML if scheduled by ORBIT, else NEON; zero-copy ptr_c0 when single-grid!)
-      eng.run_gemm_dual(lw.gateup_w, m, HIDDEN, sync_tel, lw.gateup_w.use_dual);
-      const uint16_t *gateup_out = lw.gateup_w.use_dual ? eng.c_host.data() : eng.ptr_c0;
+      // Fused SwiGLU (AIE-ML if scheduled by ORBIT, else cached-c_host NEON)
+      eng.run_gemm_dual(lw.gateup_w, m, HIDDEN, sync_tel, true);
+      const uint16_t *gateup_out = eng.c_host.data();
       if (!eng.run_aie_swiglu(gateup_out, eng.ptr_a, m)) {
         if (m >= 2) {
           int mid = m / 2;
@@ -1390,9 +1397,8 @@ static int orbit_vek280_run_qwen(int argc, char **argv, const OrbitAutoGridConfi
         if (lw.down_w.N1 > 0)
           bf16_res_add_f32_neon(eng.ptr_c1, h.data() + lw.down_w.N0, lw.down_w.N1);
       } else {
-        eng.run_gemm_dual(lw.down_w, m, INTERMEDIATE, sync_tel, lw.down_w.use_dual);
-        const uint16_t *down_out = lw.down_w.use_dual ? eng.c_host.data() : eng.ptr_c0;
-        bf16_res_add_f32_neon(down_out, h.data(), size_t(m) * HIDDEN);
+        eng.run_gemm_dual(lw.down_w, m, INTERMEDIATE, sync_tel, true);
+        bf16_res_add_f32_neon(eng.c_host.data(), h.data(), size_t(m) * HIDDEN);
       }
     }
 

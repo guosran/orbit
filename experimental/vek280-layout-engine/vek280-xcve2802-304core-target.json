@@ -208,6 +208,16 @@
       "comm_mode": "unicast"
     },
     {
+      "id": "ps_to_aie_gmio_hostpack",
+      "source": "ddr_lpddr4",
+      "target": "aie_memtile_sram",
+      "resource": "aie_gmio_dma",
+      "latency_ms": 1.00,
+      "bandwidth_bytes_per_ms": 225000.0,
+      "transfer_mode": "materialized",
+      "comm_mode": "unicast"
+    },
+    {
       "id": "ddr_to_pl",
       "source": "ddr_lpddr4",
       "target": "pl_uram_cache",
