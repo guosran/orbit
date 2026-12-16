@@ -300,6 +300,17 @@ int main() {
   assert(!evaluateHeterogeneousDomainMapping(parsed, excessComputeDemand,
                                               invalidResult, err));
 
+  // Edgeless host->device slice causality: device slice must wait for host slice end.
+  HeterogeneousDomainMappingChoice edgelessHostToDev;
+  edgelessHostToDev.hostDomain = unfused.hostDomain;
+  edgelessHostToDev.submissionLatencyMs = unfused.submissionLatencyMs;
+  edgelessHostToDev.tasks = {unfused.tasks[0], unfused.tasks[1]};
+  HeterogeneousDomainMappingResult edgelessRes;
+  assert(evaluateHeterogeneousDomainMapping(parsed, edgelessHostToDev,
+                                            edgelessRes, err));
+  assert(edgelessRes.taskStartMs[1] >=
+         unfused.tasks[0].computeMs + unfused.submissionLatencyMs - 1e-9);
+
   std::cout << "heterogeneous-tree-pl-aie PASS: unfused="
             << unfusedRes.makespanMs
             << " ms vs pl_chained=" << plChainedRes.makespanMs

@@ -1079,7 +1079,7 @@ bool orbit::taskflow::evaluateHeterogeneousDomainMapping(
       if (i == result.slices[mySlice].beginTask) {
         if (!hasIncomingEdge && mySlice > 0 &&
             result.slices[mySlice - 1].device == resolvedHostDomain) {
-          start = std::max(start, sliceStartMs[mySlice - 1]);
+          start = std::max(start, sliceEndMs[mySlice - 1]);
         }
         start += choice.submissionLatencyMs;
       } else {

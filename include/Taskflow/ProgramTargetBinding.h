@@ -52,7 +52,5 @@ bool checkLinkDmaCapability(const StaticTransfer &link, int64_t dims,
 bool tryEstimateLinkTransferMs(const StaticTransfer &link, int64_t payloadBytes,
                                int64_t streamTiles, double &outMs,
                                std::string &error);
-double estimateLinkTransferMs(const StaticTransfer &link, int64_t payloadBytes,
-                              int64_t streamTiles = 1);
 } // namespace orbit::taskflow
 #endif

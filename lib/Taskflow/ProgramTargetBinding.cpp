@@ -211,6 +211,13 @@ bool orbit::taskflow::tryEstimateLinkTransferMs(const StaticTransfer &link,
   if (payloadBytes < 0 || streamTiles <= 0) {
     return fail(error, "invalid payloadBytes or streamTiles on link " + link.id);
   }
+  if (!std::isfinite(link.latencyMs) || link.latencyMs < 0.0 ||
+      !std::isfinite(link.bandwidthBytesPerMs) ||
+      !std::isfinite(link.initiationIntervalMs) ||
+      link.initiationIntervalMs < 0.0) {
+    return fail(error, "invalid non-finite/negative cost fields on link " +
+                           link.id);
+  }
   if (payloadBytes > 0 && link.bandwidthBytesPerMs <= 0.0) {
     return fail(error, "uncalibrated bandwidth on link " + link.id +
                            " for non-zero payload");
@@ -229,16 +236,4 @@ bool orbit::taskflow::tryEstimateLinkTransferMs(const StaticTransfer &link,
   }
   outMs = link.latencyMs + bwMs;
   return true;
-}
-
-double orbit::taskflow::estimateLinkTransferMs(const StaticTransfer &link,
-                                               int64_t payloadBytes,
-                                               int64_t streamTiles) {
-  double outMs = 0.0;
-  std::string ignored;
-  if (tryEstimateLinkTransferMs(link, payloadBytes, streamTiles, outMs,
-                                ignored)) {
-    return outMs;
-  }
-  return link.latencyMs;
 }

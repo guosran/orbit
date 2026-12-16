@@ -214,17 +214,21 @@ bool orbit::taskflow::validateMemoryArchitecture(const StaticConfig &c,
         l.latencyMs < 0 || !std::isfinite(l.bandwidthBytesPerMs) ||
         l.bandwidthBytesPerMs < 0)
       return fail(e, "invalid transfer path/resource/domain/cost");
-    if (l.transferMode != "materialized" && l.transferMode != "streaming")
+    if (l.transferMode != "materialized" && l.transferMode != "streaming") {
       return fail(e, "invalid link transfer_mode");
+    }
     if (l.commMode != "unicast" && l.commMode != "broadcast" &&
         l.commMode != "packet_multicast" && l.commMode != "cascade" &&
-        l.commMode != "neighbor_shared")
+        l.commMode != "neighbor_shared") {
       return fail(e, "invalid link comm_mode: " + l.commMode);
-    if (l.maxFanout <= 0 || l.repeatCountMax <= 0 || l.portsPerChannel <= 0)
+    }
+    if (l.maxFanout <= 0 || l.repeatCountMax <= 0 || l.portsPerChannel <= 0) {
       return fail(e, "invalid link fanout/repeat_count/ports_per_channel");
+    }
     if (!std::isfinite(l.initiationIntervalMs) || l.initiationIntervalMs < 0 ||
-        l.fifoDepthBytes < 0 || l.maxDims < 0 || l.maxStrideBytes < 0)
+        l.fifoDepthBytes < 0 || l.maxDims < 0 || l.maxStrideBytes < 0) {
       return fail(e, "invalid transfer path/resource/domain/cost");
+    }
     for (const auto &demand : l.staticResourceDemands) {
       auto target = resource(c, demand.first);
       if (!target || demand.second <= 0) {
@@ -315,8 +319,9 @@ orbit::taskflow::serializeMemoryArchitecture(const StaticConfig &c) {
         shares[a.first] = a.second;
       x["shared_resources"] = std::move(shares);
     }
-    if (r.allocationMode != "temporal")
+    if (r.allocationMode != "temporal") {
       x["allocation_mode"] = r.allocationMode;
+    }
     resources.push_back(std::move(x));
   }
   for (const auto &m : c.memories) {
@@ -330,24 +335,34 @@ orbit::taskflow::serializeMemoryArchitecture(const StaticConfig &c) {
       entry["capacity_bytes"] = nullptr;
       entry["capacity_known"] = false;
     }
-    if (m.alignmentBytes != 1)
+    if (m.alignmentBytes != 1) {
       entry["alignment_bytes"] = m.alignmentBytes;
-    if (m.numBanks > 0)
+    }
+    if (m.numBanks > 0) {
       entry["num_banks"] = m.numBanks;
-    if (m.bankWidthBytes > 0)
+    }
+    if (m.bankWidthBytes > 0) {
       entry["bank_width_bytes"] = m.bankWidthBytes;
-    if (m.readPorts > 0)
+    }
+    if (m.readPorts > 0) {
       entry["read_ports"] = m.readPorts;
-    if (m.writePorts > 0)
+    }
+    if (m.writePorts > 0) {
       entry["write_ports"] = m.writePorts;
-    if (m.accessCycles > 0)
+    }
+    if (m.accessCycles > 0) {
       entry["access_cycles"] = m.accessCycles;
-    if (m.bandwidthBytesPerMs > 0)
+    }
+    if (m.bandwidthBytesPerMs > 0) {
       entry["bandwidth_bytes_per_ms"] = m.bandwidthBytesPerMs;
-    if (m.physicalChannels > 0)
+    }
+    if (m.physicalChannels > 0) {
       entry["physical_channels"] = m.physicalChannels;
-    if (m.contentionPenaltyPerExtraPort > 0)
-      entry["contention_penalty_per_extra_port"] = m.contentionPenaltyPerExtraPort;
+    }
+    if (m.contentionPenaltyPerExtraPort > 0) {
+      entry["contention_penalty_per_extra_port"] =
+          m.contentionPenaltyPerExtraPort;
+    }
     if (!m.channelTags.empty()) {
       A tags;
       for (const auto &tag : m.channelTags) {
@@ -357,60 +372,70 @@ orbit::taskflow::serializeMemoryArchitecture(const StaticConfig &c) {
     }
     if (!m.accessorLatencyCycles.empty()) {
       O lats;
-      for (const auto &entry : m.accessorLatencyCycles) {
-        lats[entry.first] = entry.second;
+      for (const auto &latEntry : m.accessorLatencyCycles) {
+        lats[latEntry.first] = latEntry.second;
       }
       entry["accessor_latency_cycles"] = std::move(lats);
     }
     memories.push_back(std::move(entry));
   }
-  for (const auto &l : c.links) {
-    O entry{{"id", l.id},
-            {"source", l.source},
-            {"target", l.target},
-            {"resource", l.resource},
-            {"domain", l.domain},
-            {"latency_ms", l.latencyMs},
-            {"bandwidth_bytes_per_ms", l.bandwidthBytesPerMs},
-            {"min_bytes", l.minBytes},
-            {"max_bytes", l.maxBytes},
-            {"temporary_bytes", l.temporaryBytes},
-            {"source_layout", l.sourceLayout},
-            {"target_layout", l.targetLayout},
-            {"source_dtype", l.sourceDtype},
-            {"target_dtype", l.targetDtype},
-            {"memory", l.memory},
-            {"source_device", l.sourceDevice},
-            {"target_device", l.targetDevice},
-            {"provenance", O{{"kind", l.provenance.kind},
-                             {"source", l.provenance.source}}},
+  for (const auto &link : c.links) {
+    O entry{{"id", link.id},
+            {"source", link.source},
+            {"target", link.target},
+            {"resource", link.resource},
+            {"domain", link.domain},
+            {"latency_ms", link.latencyMs},
+            {"bandwidth_bytes_per_ms", link.bandwidthBytesPerMs},
+            {"min_bytes", link.minBytes},
+            {"max_bytes", link.maxBytes},
+            {"temporary_bytes", link.temporaryBytes},
+            {"source_layout", link.sourceLayout},
+            {"target_layout", link.targetLayout},
+            {"source_dtype", link.sourceDtype},
+            {"target_dtype", link.targetDtype},
+            {"memory", link.memory},
+            {"source_device", link.sourceDevice},
+            {"target_device", link.targetDevice},
+            {"provenance", O{{"kind", link.provenance.kind},
+                             {"source", link.provenance.source}}},
             {"cost_status",
-             l.bandwidthBytesPerMs > 0 && !l.provenance.source.empty()
+             link.bandwidthBytesPerMs > 0 && !link.provenance.source.empty()
                  ? "target_estimate"
                  : "uncalibrated"}};
-    if (l.transferMode != "materialized")
-      entry["transfer_mode"] = l.transferMode;
-    if (l.commMode != "unicast")
-      entry["comm_mode"] = l.commMode;
-    if (l.maxFanout > 1)
-      entry["max_fanout"] = l.maxFanout;
-    if (l.supportsInFlightRelayout)
+    if (link.transferMode != "materialized") {
+      entry["transfer_mode"] = link.transferMode;
+    }
+    if (link.commMode != "unicast") {
+      entry["comm_mode"] = link.commMode;
+    }
+    if (link.maxFanout > 1) {
+      entry["max_fanout"] = link.maxFanout;
+    }
+    if (link.supportsInFlightRelayout) {
       entry["supports_in_flight_relayout"] = true;
-    if (l.repeatCountMax > 1)
-      entry["repeat_count_max"] = l.repeatCountMax;
-    if (l.portsPerChannel > 1)
-      entry["ports_per_channel"] = l.portsPerChannel;
-    if (l.initiationIntervalMs > 0)
-      entry["initiation_interval_ms"] = l.initiationIntervalMs;
-    if (l.fifoDepthBytes > 0)
-      entry["fifo_depth_bytes"] = l.fifoDepthBytes;
-    if (l.maxDims > 0)
-      entry["max_dims"] = l.maxDims;
-    if (l.maxStrideBytes > 0)
-      entry["max_stride_bytes"] = l.maxStrideBytes;
-    if (!l.staticResourceDemands.empty()) {
+    }
+    if (link.repeatCountMax > 1) {
+      entry["repeat_count_max"] = link.repeatCountMax;
+    }
+    if (link.portsPerChannel > 1) {
+      entry["ports_per_channel"] = link.portsPerChannel;
+    }
+    if (link.initiationIntervalMs > 0) {
+      entry["initiation_interval_ms"] = link.initiationIntervalMs;
+    }
+    if (link.fifoDepthBytes > 0) {
+      entry["fifo_depth_bytes"] = link.fifoDepthBytes;
+    }
+    if (link.maxDims > 0) {
+      entry["max_dims"] = link.maxDims;
+    }
+    if (link.maxStrideBytes > 0) {
+      entry["max_stride_bytes"] = link.maxStrideBytes;
+    }
+    if (!link.staticResourceDemands.empty()) {
       O demands;
-      for (const auto &demand : l.staticResourceDemands) {
+      for (const auto &demand : link.staticResourceDemands) {
         demands[demand.first] = demand.second;
       }
       entry["static_resource_demands"] = std::move(demands);
