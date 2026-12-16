@@ -175,9 +175,20 @@ bool sourceVariant(const GenericAnalysis &a, ProgramJointDomain &d,
   std::map<size_t, size_t> versionCopy;
   for (size_t i = 0; i < g.copies.size(); ++i)
     versionCopy[g.copies[i].version] = i;
+  auto hostCompute =
+      std::find_if(d.target.resources.begin(), d.target.resources.end(),
+                   [&](const auto &r) {
+                     return r.kind == "compute" &&
+                            memoryAccessible(d.target, d.hostMemory, r.id);
+                   });
+  if (hostCompute == d.target.resources.end())
+    return fail(e, "source reference graph requires a host-accessible "
+                   "compute resource");
   GenericMappingPlan adapter;
   adapter.strategy = "serial-tiled";
   adapter.memoryBinding.hostMemory = d.hostMemory;
+  adapter.memoryBinding.computeResource = hostCompute->id;
+  adapter.memoryBinding.localMemory = d.hostMemory;
   for (size_t task = 0; task < a.tasks.size(); ++task)
     adapter.taskImplementations.push_back({task, "scalar", -1, 1});
   std::vector<std::vector<size_t>> taskEvents(a.tasks.size());
@@ -202,16 +213,7 @@ bool sourceVariant(const GenericAnalysis &a, ProgramJointDomain &d,
       compute.kind = "compute";
       compute.task = task;
       compute.phase = event;
-      auto host =
-          std::find_if(d.target.resources.begin(), d.target.resources.end(),
-                       [&](const auto &r) {
-                         return r.kind == "compute" &&
-                                memoryAccessible(d.target, d.hostMemory, r.id);
-                       });
-      if (host == d.target.resources.end())
-        return fail(e, "source reference graph requires a host-accessible "
-                       "compute resource");
-      compute.resource = host->id;
+      compute.resource = hostCompute->id;
       compute.memory = d.hostMemory;
       std::set<size_t> reads, writes;
       for (const auto &r : phase.regions) {
@@ -501,7 +503,7 @@ bool orbit::taskflow::buildProgramJointDomain(const GenericAnalysis &a,
       if (m.id == d.hostMemory || !memoryAccessible(d.target, m.id, r.id))
         continue;
       ProgramJointPlace place;
-      place.binding = {0, r.id, m.id, "scalar"};
+      place.binding = {0, r.id, m.id, "scalar", 1, {}};
       for (size_t li = 0; li < d.target.links.size(); ++li) {
         const auto &link = d.target.links[li];
         if (link.source == d.hostMemory && link.target == m.id)

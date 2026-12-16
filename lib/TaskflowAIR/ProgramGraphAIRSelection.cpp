@@ -25,7 +25,7 @@ std::optional<InputRectangle> inputRectangle(const ProgramGraph &g,
   auto sourceMemory = llvm::find_if(g.memories, [&](const auto &memory) {
     return memory.id == source.memory;
   });
-  if (sourceMemory->kind != "system-bo")
+  if (sourceMemory == g.memories.end() || sourceMemory->kind != "system-bo")
     return {};
   const auto &target = g.allocations[g.copies[value.writes.front()].allocation];
   const auto &region = *value.transferRegion;
@@ -39,7 +39,7 @@ bool hostOutput(const ProgramGraph &g, size_t event) {
   const auto &target = g.allocations[g.copies[value.writes.front()].allocation];
   auto memory = llvm::find_if(
       g.memories, [&](const auto &entry) { return entry.id == target.memory; });
-  return memory->kind == "system-bo";
+  return memory != g.memories.end() && memory->kind == "system-bo";
 }
 bool checkTransferIsolation(const ProgramGraph &g, size_t begin, size_t end,
                             std::string &error) {
@@ -139,7 +139,8 @@ bool orbit::taskflow::checkProgramGraphAIRSelectionUnion(
         auto memory = llvm::find_if(g.memories, [&](const auto &m) {
           return m.id == g.allocations[g.copies[copy].allocation].memory;
         });
-        (memory->kind == "system-bo" ? inputs : outputs)
+        ((memory != g.memories.end() && memory->kind == "system-bo") ? inputs
+                                                                     : outputs)
             .push_back(int64_t(event));
       }
     }
