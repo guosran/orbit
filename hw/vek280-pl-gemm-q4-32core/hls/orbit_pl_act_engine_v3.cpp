@@ -66,11 +66,14 @@ extern "C" void orbit_pl_act_engine_v3(
     }
 
     // 1. Load entire A[cur_valid_rows, K] into on-chip URAM ONCE in long contiguous bursts!
+    // Guard against k_beats > 2048 (K <= 16384) to prevent URAM overflow.
+    const uint32_t safe_k_beats = (k_beats <= 2048u) ? k_beats : 2048u;
     for (uint32_t r = 0; r < cur_valid_rows; ++r) {
-      uint64_t row_off = (base_row_m + r) * uint64_t(k_beats);
-      for (uint32_t c = 0; c < k_beats; ++c) {
+#pragma HLS LOOP_FLATTEN off
+      const beat_t *row_ptr = ddr_a + (base_row_m + r) * uint64_t(k_beats);
+      for (uint32_t c = 0; c < safe_k_beats; ++c) {
 #pragma HLS PIPELINE II=1
-        beat_t w = ddr_a[row_off + c];
+        beat_t w = row_ptr[c];
         uint32_t s = (c >> 3) & 3;
         uint32_t col_s = ((c >> 5) << 3) | (c & 7);
         uint32_t idx = (r << 9) | col_s;
@@ -100,14 +103,18 @@ extern "C" void orbit_pl_act_engine_v3(
           uint32_t ki  = (t >> 2) & 7;
           uint32_t rr  = t & 3;
           uint32_t row = (mi << 2) + rr;
-          uint32_t idx = (row << 9) | (k_blk << 3) | ki;
-          bool valid = (row < cur_valid_rows);
+          uint32_t idx = (row << 9) | ((k_blk & 63u) << 3) | ki;
+          bool row_ok = (row < cur_valid_rows) && (k_blk < 64u);
+          uint32_t c0 = (k_blk << 5) | ki;
+          uint32_t c1 = c0 | 8u;
+          uint32_t c2 = c0 | 16u;
+          uint32_t c3 = c0 | 24u;
 
           plio_pkt_t p0, p1, p2, p3;
-          p0.data = valid ? a_cache[0][idx] : beat_t(0);
-          p1.data = valid ? a_cache[1][idx] : beat_t(0);
-          p2.data = valid ? a_cache[2][idx] : beat_t(0);
-          p3.data = valid ? a_cache[3][idx] : beat_t(0);
+          p0.data = (row_ok && c0 < safe_k_beats) ? a_cache[0][idx] : beat_t(0);
+          p1.data = (row_ok && c1 < safe_k_beats) ? a_cache[1][idx] : beat_t(0);
+          p2.data = (row_ok && c2 < safe_k_beats) ? a_cache[2][idx] : beat_t(0);
+          p3.data = (row_ok && c3 < safe_k_beats) ? a_cache[3][idx] : beat_t(0);
           p0.keep = -1; p0.strb = -1; p0.last = (t == 255) ? 1 : 0;
           p1.keep = -1; p1.strb = -1; p1.last = (t == 255) ? 1 : 0;
           p2.keep = -1; p2.strb = -1; p2.last = (t == 255) ? 1 : 0;

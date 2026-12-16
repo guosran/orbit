@@ -343,6 +343,8 @@ int main(int argc, char **argv) {
     }
     return searchRes.found ? 0 : 1;
   }
+  if (!emitVEK280Dir.empty())
+    return fatal("--emit-vek280 requires --heterogeneous-domain-search");
   if (!emitAieNpu1Dir.empty()) {
     std::vector<taskflow::TaskflowMatmulOp> ops;
     if (!taskflow::parseAmoebaTaskflowMatmuls(input, ops, error))

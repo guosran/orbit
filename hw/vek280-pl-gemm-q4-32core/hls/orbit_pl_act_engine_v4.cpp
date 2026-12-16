@@ -41,7 +41,7 @@ extern "C" void orbit_pl_act_engine_v4(
     hls::stream<cfg_pkt_t> &m_axis_cfg3,
     uint32_t num_cmds) {
 #pragma HLS INTERFACE m_axi port=ddr_a offset=slave bundle=gmem_a max_read_burst_length=256 num_read_outstanding=16 latency=64
-#pragma HLS INTERFACE m_axi port=cmd_queue offset=slave bundle=gmem_cmd max_read_burst_length=32 num_read_outstanding=4
+#pragma HLS INTERFACE m_axi port=cmd_queue offset=slave bundle=gmem_a max_read_burst_length=256 num_read_outstanding=16 latency=64
 #pragma HLS INTERFACE axis port=m_axis_a0
 #pragma HLS INTERFACE axis port=m_axis_a1
 #pragma HLS INTERFACE axis port=m_axis_a2
@@ -59,8 +59,16 @@ extern "C" void orbit_pl_act_engine_v4(
 #pragma HLS ARRAY_PARTITION variable=a_cache complete dim=1
 #pragma HLS BIND_STORAGE variable=a_cache type=ram_2p impl=uram
 
-  for (uint32_t cid = 0; cid < num_cmds; ++cid) {
-    ActCmdDesc cmd = cmd_queue[cid];
+  // Preload up to 256 descriptors into on-chip BRAM ONCE (0 extra NoC NMUs, 0 contention!)
+  ActCmdDesc cmd_buf[256];
+  const uint32_t safe_cmds = (num_cmds <= 256u) ? num_cmds : 256u;
+  for (uint32_t cid = 0; cid < safe_cmds; ++cid) {
+#pragma HLS PIPELINE II=1
+    cmd_buf[cid] = cmd_queue[cid];
+  }
+
+  for (uint32_t cid = 0; cid < safe_cmds; ++cid) {
+    ActCmdDesc cmd = cmd_buf[cid];
     const uint32_t tile_rows = (cmd.m_tile_rows == 4u) ? 4u : 32u;
     const uint32_t beats_per_k = (tile_rows == 4u) ? 32u : 256u;
 
@@ -73,11 +81,13 @@ extern "C" void orbit_pl_act_engine_v4(
       }
 
       // 1. Load A[cur_valid_rows, K] into URAM once per m_blk (LOOP_FLATTEN off enables AXI burst!)
+      // Guard against k_beats > 2048 (512 beats/bank = K <= 16384) to prevent URAM overflow.
+      const uint32_t safe_k_beats = (cmd.k_beats <= 2048u) ? cmd.k_beats : 2048u;
       for (uint32_t r = 0; r < cur_valid_rows; ++r) {
 #pragma HLS LOOP_FLATTEN off
         const beat_t *row_ptr = ddr_a + uint64_t(cmd.act_beat_offset) +
                                 (base_row_m + r) * uint64_t(cmd.k_beats);
-        for (uint32_t c = 0; c < cmd.k_beats; ++c) {
+        for (uint32_t c = 0; c < safe_k_beats; ++c) {
 #pragma HLS PIPELINE II=1
           beat_t w = row_ptr[c];
           uint32_t s = (c >> 3) & 3;
@@ -109,14 +119,18 @@ extern "C" void orbit_pl_act_engine_v4(
             uint32_t ki  = (t >> 2) & 7;
             uint32_t rr  = t & 3;
             uint32_t row = (mi << 2) + rr;
-            uint32_t idx = (row << 9) | (k_blk << 3) | ki;
-            bool valid = (row < cur_valid_rows);
+            uint32_t idx = (row << 9) | ((k_blk & 63u) << 3) | ki;
+            bool row_ok = (row < cur_valid_rows) && (k_blk < 64u);
+            uint32_t c0 = (k_blk << 5) | ki;
+            uint32_t c1 = c0 | 8u;
+            uint32_t c2 = c0 | 16u;
+            uint32_t c3 = c0 | 24u;
 
             plio_pkt_t p0, p1, p2, p3;
-            p0.data = valid ? a_cache[0][idx] : beat_t(0);
-            p1.data = valid ? a_cache[1][idx] : beat_t(0);
-            p2.data = valid ? a_cache[2][idx] : beat_t(0);
-            p3.data = valid ? a_cache[3][idx] : beat_t(0);
+            p0.data = (row_ok && c0 < safe_k_beats) ? a_cache[0][idx] : beat_t(0);
+            p1.data = (row_ok && c1 < safe_k_beats) ? a_cache[1][idx] : beat_t(0);
+            p2.data = (row_ok && c2 < safe_k_beats) ? a_cache[2][idx] : beat_t(0);
+            p3.data = (row_ok && c3 < safe_k_beats) ? a_cache[3][idx] : beat_t(0);
             ap_uint<1> is_last = (t == beats_per_k - 1u) ? 1 : 0;
             p0.keep = -1; p0.strb = -1; p0.last = is_last;
             p1.keep = -1; p1.strb = -1; p1.last = is_last;

@@ -12,6 +12,13 @@ static __attribute__((always_inline)) void accumulate_local_k(
     int32 k_steps) {
   using MMUL = aie::mmul<4, 8, 8, bfloat16, bfloat16, accfloat>;
 
+  if (k_steps <= 0) {
+    auto z = aie::zeros<float, 32>();
+    for (int i = 0; i < (GEMM_M_TILE * GEMM_N_TILE) / 32; ++i)
+      aie::store_v(acc_mem + i * 32, z);
+    return;
+  }
+
   for (int ks = 0; ks < k_steps; ++ks) {
     inA.acquire();
     inB.acquire();
@@ -172,6 +179,13 @@ static __attribute__((always_inline)) void accumulate_local_k_m4(
     adf::input_async_buffer<bfloat16, adf::extents<GEMM_K_TILE * GEMM_N_TILE>> &__restrict inB,
     int32 k_steps) {
   using MMUL = aie::mmul<4, 8, 8, bfloat16, bfloat16, accfloat>;
+
+  if (k_steps <= 0) {
+    auto z = aie::zeros<float, 32>();
+    for (int i = 0; i < (GEMV_M_TILE * GEMM_N_TILE) / 32; ++i)
+      aie::store_v(acc_mem_m4 + i * 32, z);
+    return;
+  }
 
   for (int ks = 0; ks < k_steps; ++ks) {
     inA.acquire();

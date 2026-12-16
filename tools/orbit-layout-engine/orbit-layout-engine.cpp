@@ -261,6 +261,10 @@ int cmdPlanFfn(int argc, char **argv) {
     std::cout << formatLayoutPlanJson(res, target);
     return 0;
   }
+  if (!res.hasBestPlan || res.bestCandidateIndex >= res.candidates.size()) {
+    std::cerr << "FFN layout planning produced no feasible candidate\n";
+    return 1;
+  }
   const auto &best = res.candidates[res.bestCandidateIndex];
   std::cout << "=== ORBIT Layout Engine: FFN W [4096x14336 BF16] on "
             << target.name << " ===\n";

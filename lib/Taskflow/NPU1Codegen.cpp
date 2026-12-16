@@ -117,6 +117,10 @@ bool searchOptimalNPU1Schedule(const TaskflowMatmulOp &op,
         if (!bPacked5D && dualPort)
           continue;
 
+        // Check if single-BD packed B fits 4 MiB stride & Size3 <= 64
+        int64_t bBlockElems = op.K * (dualPort ? half_n_block : n_block);
+        bool singleBdB = bPacked5D && (bBlockElems * inBytes <= kMaxBdStrideBytes) && (N_blocks <= kMaxBdSize3);
+
         // Hardware AIE2 4D ShimDMA legality check
         if (!bPacked5D) {
           // Row-major B: sizes=[K_div_k, nCols, k, n], strides=[k*N, n, N, 1]
@@ -126,16 +130,14 @@ bool searchOptimalNPU1Schedule(const TaskflowMatmulOp &op,
             continue;
           }
         } else {
-          // 5D-packed contiguous B: sizes=[nb_cnt, K_div_k, k*(2 or 4), n]
-          if (K_div_k > kMaxBdSizeInner || tc.n > kMaxBdSizeInner) {
+          // 5D-packed B: when !singleBdB, K_div_k is emitted on outermost dim 3 (limit kMaxBdSize3=64).
+          int64_t maxKDiv = singleBdB ? kMaxBdSizeInner : kMaxBdSize3;
+          if (K_div_k > maxKDiv || tc.n > kMaxBdSizeInner) {
             rejDma++;
             continue;
           }
         }
 
-        // Check if single-BD packed B fits 4 MiB stride & Size3 <= 64
-        int64_t bBlockElems = op.K * (dualPort ? half_n_block : n_block);
-        bool singleBdB = bPacked5D && (bBlockElems * inBytes <= kMaxBdStrideBytes) && (N_blocks <= kMaxBdSize3);
         bool barrierFree = singleBdB && (M_blocks <= 4);
 
         // Analytical AIE2 roofline cost model (ms):
@@ -216,6 +218,11 @@ bool emitNPU1AieMlir(const TaskflowMatmulOp &op,
   const int64_t tilesPerCore = M_blocks * N_blocks;
   const std::string inTy = op.inType;
   const std::string outTy = op.outType;
+  if (inTy != "bf16") {
+    error = "NPU1 codegen currently only supports bf16 input microkernels (got '" +
+            inTy + "')";
+    return false;
+  }
   const std::string mmSym = (outTy == "bf16") ? "matmul_bf16_bf16" : "matmul_bf16_f32";
 
   std::ostringstream os;
@@ -482,6 +489,10 @@ bool emitNPU1AieMlir(const TaskflowMatmulOp &op,
   mlirOut << os.str();
 
   std::ofstream jsonOut(fs::path(outDir) / "orbit_npu1_plan.json");
+  if (!jsonOut.is_open()) {
+    error = "Failed to open output JSON file in " + outDir;
+    return false;
+  }
   jsonOut << "{\n"
           << "  \"task\": \"" << op.taskName << "\",\n"
           << "  \"shape\": [" << M << ", " << K << ", " << N << "],\n"

@@ -133,9 +133,10 @@ static void q4_dequant_emitter(
 #pragma HLS BIND_STORAGE variable=q_odd type=ram_2p impl=lutram
 #pragma HLS BIND_STORAGE variable=s_pair type=ram_2p impl=lutram
 
-  const uint32_t total_tiles = m_tiles * n_blocks * k_steps;
+  const uint64_t total_tiles =
+      uint64_t(m_tiles) * uint64_t(n_blocks) * uint64_t(k_steps);
 
-  for (uint32_t step = 0; step <= total_tiles; ++step) {
+  for (uint64_t step = 0; step <= total_tiles; ++step) {
     const int wr_pp = step & 1;
     const int rd_pp = 1 - wr_pp;
     const bool do_load = (step < total_tiles);

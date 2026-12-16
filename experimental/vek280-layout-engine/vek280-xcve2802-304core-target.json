@@ -156,7 +156,7 @@
     {
       "id": "aie_l1_cascade",
       "source": "aie_l1_sram",
-      "target": "aie_memtile_sram",
+      "target": "aie_l1_sram",
       "resource": "aie_cascade_link",
       "latency_ms": 0.000064,
       "bandwidth_bytes_per_ms": 64000000.0,
@@ -167,7 +167,7 @@
     {
       "id": "aie_l1_neighbor_shared",
       "source": "aie_l1_sram",
-      "target": "aie_memtile_sram",
+      "target": "aie_l1_sram",
       "resource": "aie_neighbor_bus",
       "latency_ms": 0.000001,
       "bandwidth_bytes_per_ms": 64000000.0,

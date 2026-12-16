@@ -573,15 +573,18 @@ struct Vek280EngineFlex48 {
   std::vector<uint16_t *> ptr_attn_q, ptr_attn_k, ptr_attn_v, ptr_attn_o;
 
   void init_optional_aie_attn(const OrbitAutoGridConfig &cfg) {
+    const int rms_c = std::max(1, cfg.vec_rmsnorm_cores);
+    const int swi_c = std::max(1, cfg.vec_swiglu_cores);
+    const int rope_c = std::max(1, cfg.vec_rope_cores);
     vec_rmsnorm.init(xrt, dev, uuid, cfg.vec_rmsnorm_graph,
                      cfg.vec_rmsnorm_cores, cfg.vec_rmsnorm_fanout,
-                     HIDDEN, /*max_iters=*/(MAX_PROMPT_M + 7) / 8 + 1);
+                     HIDDEN, /*max_iters=*/(MAX_PROMPT_M + rms_c - 1) / rms_c + 1);
     vec_swiglu.init(xrt, dev, uuid, cfg.vec_swiglu_graph,
                     cfg.vec_swiglu_cores, cfg.vec_swiglu_fanout,
-                    256, /*max_iters=*/(MAX_PROMPT_M * (INTERMEDIATE / 256) + 7) / 8 + 1);
+                    256, /*max_iters=*/(MAX_PROMPT_M * (INTERMEDIATE / 256) + swi_c - 1) / swi_c + 1);
     vec_rope.init(xrt, dev, uuid, cfg.vec_rope_graph,
                   cfg.vec_rope_cores, cfg.vec_rope_fanout,
-                  HEAD_DIM, /*max_iters=*/(MAX_PROMPT_M * (NUM_Q_HEADS + NUM_KV_HEADS) + 7) / 8 + 1);
+                  HEAD_DIM, /*max_iters=*/(MAX_PROMPT_M * (NUM_Q_HEADS + NUM_KV_HEADS) + rope_c - 1) / rope_c + 1);
     if (cfg.vec_attn_cores <= 0 || cfg.vec_attn_graph.empty() ||
         !xrt.xrtAIESyncBOAIENB || !xrt.xrtAIEWaitGMIO)
       return;
@@ -843,49 +846,9 @@ struct Vek280EngineFlex48 {
       return true;
     }
 
-    // 2. General FlashAttention-2 tiled path for long Prefill (seq_len > 32) & Decode (pos_start > 0):
-    //    Processes arbitrary [m, seq_len] in S_TILE=32 KV blocks with exact FP32 online-softmax!
-    const float inv_sqrt_d = 1.0f / std::sqrt(float(D));
-    for (int s = 0; s < m; ++s) {
-      int q_pos = pos_start + s;
-      int valid_k = std::min(seq_len, q_pos + 1);
-      for (int qh = 0; qh < kNumQHeads; ++qh) {
-        int kvh = qh / kGroupSize;
-        const float *q_vec = q + size_t(s) * 2048 + size_t(qh) * D;
-        float running_max = -1e30f;
-        float running_sum = 0.0f;
-        float acc_o[D];
-        std::memset(acc_o, 0, sizeof(acc_o));
-        for (int k0 = 0; k0 < valid_k; k0 += S_TILE) {
-          int k_end = std::min(valid_k, k0 + S_TILE);
-          float scores[S_TILE];
-          float blk_max = -1e30f;
-          for (int k = k0; k < k_end; ++k) {
-            const float *k_vec = kv_k + size_t(k) * 256 + size_t(kvh) * D;
-            float dot = 0.0f;
-            for (int d = 0; d < D; ++d) dot += q_vec[d] * k_vec[d];
-            dot *= inv_sqrt_d;
-            scores[k - k0] = dot;
-            if (dot > blk_max) blk_max = dot;
-          }
-          float new_max = std::max(running_max, blk_max);
-          float prev_scale = std::exp(running_max - new_max);
-          running_sum *= prev_scale;
-          for (int d = 0; d < D; ++d) acc_o[d] *= prev_scale;
-          for (int k = k0; k < k_end; ++k) {
-            float p = std::exp(scores[k - k0] - new_max);
-            running_sum += p;
-            const float *v_vec = kv_v + size_t(k) * 256 + size_t(kvh) * D;
-            for (int d = 0; d < D; ++d) acc_o[d] += p * v_vec[d];
-          }
-          running_max = new_max;
-        }
-        float inv_sum = 1.0f / (running_sum + 1e-12f);
-        uint16_t *o_dst = out_bf16 + size_t(s) * 2048 + size_t(qh) * D;
-        for (int d = 0; d < D; ++d) o_dst[d] = f32_to_bf16(acc_o[d] * inv_sum);
-      }
-    }
-    return true;
+    // 2. For long Prefill (seq_len > 32) or Decode (pos_start > 0), return false so the caller
+    //    dispatches to the 2-core NEON gqa_causal_attn_worker instead of a slow scalar loop.
+    return false;
   }
 
   int grp = 0;
@@ -893,6 +856,7 @@ struct Vek280EngineFlex48 {
   // Shared read-only activation BO + per-grid output/telemetry BOs
   bool bo_c0_cacheable = false;
   bool use_batch_pl = false;
+  uint32_t m_tile_rows = 32;
   void *bo_a = nullptr;
   void *bo_c0 = nullptr, *bo_c1 = nullptr;
   void *bo_t0 = nullptr, *bo_t1 = nullptr;
@@ -1079,7 +1043,8 @@ struct Vek280EngineFlex48 {
   void run_gemm_dual(const Q4WeightDualGrid &w, uint32_t valid_m, uint32_t K,
                      bool sync_tel, bool assemble_c) {
     double t0 = now_ms();
-    uint32_t m_tiles    = (valid_m + 31) / 32;
+    const uint32_t tile_m = (m_tile_rows == 4u) ? 4u : 32u;
+    uint32_t m_tiles    = (valid_m + tile_m - 1) / tile_m;
     uint32_t k_steps    = K / 256;
     uint32_t k_beats    = K / 8;
     uint32_t n512_0     = w.N0 / 32;
@@ -1088,37 +1053,50 @@ struct Vek280EngineFlex48 {
     double t1 = now_ms();
 
     if (!w.use_dual) {
-      xrt.xrtRunSetArg(r_act0, 9,  m_tiles);
-      xrt.xrtRunSetArg(r_act0, 10, w.nb_g0);
-      xrt.xrtRunSetArg(r_act0, 11, k_steps);
-      xrt.xrtRunSetArg(r_act0, 12, valid_m);
-      xrt.xrtRunSetArg(r_act0, 13, k_beats);
+      double t2 = t1, t3 = t1, t4 = t1;
+      if (use_batch_pl) {
+        // v4/batch PL kernels take descriptor queues rather than v3 scalar arguments.
+        ptr_cmd_act[0] = {0u, m_tiles, w.nb_g0, k_steps, valid_m, k_beats, tile_m, 0u};
+        ptr_cmd_wgt[0] = {{0ULL, 0ULL, 0ULL, 0ULL}, m_tiles, w.nb_g0, k_steps, 0u, 0ULL, 0ULL};
+        ptr_cmd_out[0] = {0u, m_tiles, w.nb_g0, valid_m, n512_0, tile_m, 0u, 0u};
+        t2 = now_ms();
+        uint32_t total_tiles = m_tiles * w.nb_g0 * k_steps;
+        run_gemm_batch_v4(w.bo0[0], w.bo0[1], w.bo0[2], w.bo0[3], 1u, total_tiles);
+        t3 = t2;
+        t4 = now_ms();
+      } else {
+        xrt.xrtRunSetArg(r_act0, 9,  m_tiles);
+        xrt.xrtRunSetArg(r_act0, 10, w.nb_g0);
+        xrt.xrtRunSetArg(r_act0, 11, k_steps);
+        xrt.xrtRunSetArg(r_act0, 12, valid_m);
+        xrt.xrtRunSetArg(r_act0, 13, k_beats);
 
-      xrt.xrtRunSetArg(r_wgt0, 0,  w.bo0[0]);
-      xrt.xrtRunSetArg(r_wgt0, 1,  w.bo0[1]);
-      xrt.xrtRunSetArg(r_wgt0, 2,  w.bo0[2]);
-      xrt.xrtRunSetArg(r_wgt0, 3,  w.bo0[3]);
-      xrt.xrtRunSetArg(r_wgt0, 36, m_tiles);
-      xrt.xrtRunSetArg(r_wgt0, 37, w.nb_g0);
-      xrt.xrtRunSetArg(r_wgt0, 38, k_steps);
+        xrt.xrtRunSetArg(r_wgt0, 0,  w.bo0[0]);
+        xrt.xrtRunSetArg(r_wgt0, 1,  w.bo0[1]);
+        xrt.xrtRunSetArg(r_wgt0, 2,  w.bo0[2]);
+        xrt.xrtRunSetArg(r_wgt0, 3,  w.bo0[3]);
+        xrt.xrtRunSetArg(r_wgt0, 36, m_tiles);
+        xrt.xrtRunSetArg(r_wgt0, 37, w.nb_g0);
+        xrt.xrtRunSetArg(r_wgt0, 38, k_steps);
 
-      xrt.xrtRunSetArg(r_out0, 10, m_tiles);
-      xrt.xrtRunSetArg(r_out0, 11, w.nb_g0);
-      xrt.xrtRunSetArg(r_out0, 12, valid_m);
-      xrt.xrtRunSetArg(r_out0, 13, n512_0);
-      double t2 = now_ms();
+        xrt.xrtRunSetArg(r_out0, 10, m_tiles);
+        xrt.xrtRunSetArg(r_out0, 11, w.nb_g0);
+        xrt.xrtRunSetArg(r_out0, 12, valid_m);
+        xrt.xrtRunSetArg(r_out0, 13, n512_0);
+        t2 = now_ms();
 
-      xrt.xrtRunStart(r_out0);
-      xrt.xrtRunStart(r_act0);
-      xrt.xrtRunStart(r_wgt0);
-      double t3 = now_ms();
+        xrt.xrtRunStart(r_out0);
+        xrt.xrtRunStart(r_act0);
+        xrt.xrtRunStart(r_wgt0);
+        t3 = now_ms();
 
-      int s_out0 = xrt.xrtRunWaitFor(r_out0, 20000);
-      int s_act0 = xrt.xrtRunWaitFor(r_act0, 20000);
-      int s_wgt0 = xrt.xrtRunWaitFor(r_wgt0, 20000);
-      if (s_out0 != 4 || s_act0 != 4 || s_wgt0 != 4)
-        throw std::runtime_error("Single-grid GEMM wait failed");
-      double t4 = now_ms();
+        int s_out0 = xrt.xrtRunWaitFor(r_out0, 20000);
+        int s_act0 = xrt.xrtRunWaitFor(r_act0, 20000);
+        int s_wgt0 = xrt.xrtRunWaitFor(r_wgt0, 20000);
+        if (s_out0 != 4 || s_act0 != 4 || s_wgt0 != 4)
+          throw std::runtime_error("Single-grid GEMM wait failed");
+        t4 = now_ms();
+      }
 
       sync_from_dev(bo_c0, size_t(valid_m) * w.N0 * 2);
       if (sync_tel) {
@@ -1427,9 +1405,14 @@ static int orbit_vek280_run_qwen(int argc, char **argv, const OrbitAutoGridConfi
   const int tiles_layer_g1 = int(layers[0].qkv_w.nb_g1 + layers[0].o_w.nb_g1 +
                                  layers[0].gateup_w.nb_g1 + layers[0].down_w.nb_g1);
 
+  const int tile_m_cfg = (cfg.m_tile == 4) ? 4 : 32;
+  eng.m_tile_rows = static_cast<uint32_t>(tile_m_cfg);
   auto forward_step = [&](int m, int pos_start, bool sync_tel) -> int {
+    if (m <= 0 || m > MAX_PROMPT_M || pos_start < 0 || pos_start + m > MAX_SEQ)
+      throw std::runtime_error("forward_step bounds exceeded (m=" + std::to_string(m) +
+                               ", pos=" + std::to_string(pos_start) + ")");
     int seq_len = pos_start + m;
-    int m_tiles = (m + 31) / 32;
+    int m_tiles = (m + tile_m_cfg - 1) / tile_m_cfg;
     int total_g0 = m_tiles * NUM_LAYERS * tiles_layer_g0 + int(lm_head_w.nb_g0);
     int total_g1 = m_tiles * NUM_LAYERS * tiles_layer_g1 + int(lm_head_w.nb_g1);
     eng.begin_token_graphs(total_g0, total_g1);
@@ -1451,7 +1434,7 @@ static int orbit_vek280_run_qwen(int argc, char **argv, const OrbitAutoGridConfi
           rms_norm_bf16_out_neon(h.data(), lw.in_norm.data(), eng.ptr_a, m, HIDDEN);
         }
       }
-      eng.run_gemm_dual(lw.qkv_w, m, HIDDEN, sync_tel, false);
+      eng.run_gemm_dual(lw.qkv_w, m, HIDDEN, sync_tel, lw.qkv_w.use_dual);
       const uint16_t *qkv_out = lw.qkv_w.use_dual ? eng.c_host.data() : eng.ptr_c0;
 
       // Unpack QKV + Bias + RoPE (AIE-ML if scheduled by ORBIT, else NEON) + KV-cache update
@@ -1485,9 +1468,10 @@ static int orbit_vek280_run_qwen(int argc, char **argv, const OrbitAutoGridConfi
         }
       }
 
-      // O projection [M, 2048] x [2048, 2048] on g0 (32-core, zero copy!) + NEON residual add
-      eng.run_gemm_dual(lw.o_w, m, HIDDEN, sync_tel, false);
-      bf16_res_add_f32_neon(eng.ptr_c0, h.data(), size_t(m) * HIDDEN);
+      // O projection [M, 2048] x [2048, 2048] + NEON residual add
+      eng.run_gemm_dual(lw.o_w, m, HIDDEN, sync_tel, lw.o_w.use_dual);
+      const uint16_t *o_out = lw.o_w.use_dual ? eng.c_host.data() : eng.ptr_c0;
+      bf16_res_add_f32_neon(o_out, h.data(), size_t(m) * HIDDEN);
 
       // 2. Post-attention RMSNorm (AIE-ML if scheduled by ORBIT, else NEON) -> FUSED Gate+Up
       if (!eng.run_aie_rmsnorm(h.data(), lw.post_norm.data(), eng.ptr_a, m)) {

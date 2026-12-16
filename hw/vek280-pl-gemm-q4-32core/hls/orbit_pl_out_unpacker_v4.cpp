@@ -48,8 +48,8 @@ extern "C" void orbit_pl_out_unpacker_v4(
 #pragma HLS INTERFACE axis port=s_axis_c6
 #pragma HLS INTERFACE axis port=s_axis_c7
 #pragma HLS INTERFACE m_axi port=ddr_c offset=slave bundle=gmem_c max_write_burst_length=64 num_write_outstanding=16 latency=64
-#pragma HLS INTERFACE m_axi port=cmd_queue offset=slave bundle=gmem_cmd max_read_burst_length=32 num_read_outstanding=4
-#pragma HLS INTERFACE m_axi port=telemetry_out offset=slave bundle=gmem_tel max_write_burst_length=16 num_write_outstanding=4
+#pragma HLS INTERFACE m_axi port=cmd_queue offset=slave bundle=gmem_tel max_read_burst_length=16 num_read_outstanding=4 max_write_burst_length=16 num_write_outstanding=4
+#pragma HLS INTERFACE m_axi port=telemetry_out offset=slave bundle=gmem_tel max_read_burst_length=16 num_read_outstanding=4 max_write_burst_length=16 num_write_outstanding=4
 #pragma HLS INTERFACE s_axilite port=ddr_c bundle=control
 #pragma HLS INTERFACE s_axilite port=cmd_queue bundle=control
 #pragma HLS INTERFACE s_axilite port=telemetry_out bundle=control
@@ -64,8 +64,16 @@ extern "C" void orbit_pl_out_unpacker_v4(
   uint64_t total_cycles = 0;
   uint64_t total_beats = 0;
 
-  for (uint32_t cid = 0; cid < num_cmds; ++cid) {
-    OutCmdDesc cmd = cmd_queue[cid];
+  // Preload up to 256 descriptors into on-chip BRAM ONCE (shares gmem_tel -> 0 extra NoC NMUs!)
+  OutCmdDesc cmd_buf[256];
+  const uint32_t safe_cmds = (num_cmds <= 256u) ? num_cmds : 256u;
+  for (uint32_t cid = 0; cid < safe_cmds; ++cid) {
+#pragma HLS PIPELINE II=1
+    cmd_buf[cid] = cmd_queue[cid];
+  }
+
+  for (uint32_t cid = 0; cid < safe_cmds; ++cid) {
+    OutCmdDesc cmd = cmd_buf[cid];
     const uint32_t tile_rows = (cmd.m_tile_rows == 4u) ? 4u : 32u;
     const uint16_t beats_per_lane = (tile_rows == 4u) ? 16u : 128u;
 

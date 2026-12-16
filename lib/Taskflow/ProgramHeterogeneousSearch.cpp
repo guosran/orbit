@@ -560,6 +560,9 @@ HeterogeneousDomainSearchResult orbit::taskflow::searchHeterogeneousDomainMappin
   }
   auto expandSpatial = [&](const std::map<std::string, int64_t> &demands,
                            std::map<std::string, int64_t> &delta) {
+    // Match ProgramTargetBinding.cpp: within a single demand set, transitive
+    // shared-resource implications take max (not sum) so DFS never falsely prunes.
+    std::map<std::string, int64_t> local;
     for (const auto &kv : demands) {
       std::vector<std::pair<std::string, int64_t>> stack{{kv.first, kv.second}};
       std::set<std::string> visited;
@@ -568,14 +571,19 @@ HeterogeneousDomainSearchResult orbit::taskflow::searchHeterogeneousDomainMappin
         stack.pop_back();
         if (!visited.insert(cur).second)
           continue;
-        if (spatialCap.count(cur))
-          delta[cur] += units;
+        if (spatialCap.count(cur)) {
+          auto itL = local.find(cur);
+          if (itL == local.end() || itL->second < units)
+            local[cur] = units;
+        }
         auto it = sharedMap.find(cur);
         if (it != sharedMap.end())
           for (const auto &sh : it->second)
             stack.push_back({sh.first, units * sh.second});
       }
     }
+    for (const auto &kv : local)
+      delta[kv.first] += kv.second;
   };
 
   // Pre-index edges by their consumerTask so we can prune as soon as both
@@ -594,11 +602,8 @@ HeterogeneousDomainSearchResult orbit::taskflow::searchHeterogeneousDomainMappin
     chainingModes = {options.allowStreamingChaining};
 
   // Sort each task's candidates by ascending computeMs so the solver finds
-  // strong incumbents early, and precompute suffix optimistic compute bounds
-  // for exact branch-and-bound pruning when no streaming overlap can beat
-  // the current best makespan.
+  // strong incumbents early for branch-and-bound pruning.
   std::vector<std::vector<size_t>> candOrder(n);
-  std::vector<double> minTaskMs(n, 0.0);
   for (size_t i = 0; i < n; ++i) {
     candOrder[i].resize(problem.taskCandidates[i].size());
     for (size_t k = 0; k < candOrder[i].size(); ++k)
@@ -607,7 +612,6 @@ HeterogeneousDomainSearchResult orbit::taskflow::searchHeterogeneousDomainMappin
       return problem.taskCandidates[i][a].spec.computeMs <
              problem.taskCandidates[i][b].spec.computeMs;
     });
-    minTaskMs[i] = problem.taskCandidates[i][candOrder[i][0]].spec.computeMs;
   }
 
   std::vector<size_t> chosenTaskIdx(n, 0);
@@ -734,13 +738,11 @@ HeterogeneousDomainSearchResult orbit::taskflow::searchHeterogeneousDomainMappin
         std::string perr;
         findMemoryPath(target, pMem, cMem, resolvedLinks, perr);
       }
-      std::vector<std::string> newlyInstantiated;
       for (const auto &rl : resolvedLinks) {
         auto link = programLink(target, rl);
         if (link && !link->staticResourceDemands.empty() &&
             activeLinkRefCount[rl] == 0) {
           expandSpatial(link->staticResourceDemands, linkDelta);
-          newlyInstantiated.push_back(rl);
         }
       }
       if (!canAddSpatial(linkDelta)) {
@@ -772,8 +774,10 @@ HeterogeneousDomainSearchResult orbit::taskflow::searchHeterogeneousDomainMappin
         return;
       const auto &cand = problem.taskCandidates[i][k];
       // Exact optimistic lower bound: makespan >= max individual task computeMs.
+      // Use strict '>' so equal-makespan candidates can still win on tie-breakers
+      // (fewer submissions / lower spatial usage).
       double nextMaxTask = std::max(runningMaxTaskMs, cand.spec.computeMs);
-      if (out.found && nextMaxTask >= out.bestEvaluation.makespanMs - 1e-9)
+      if (out.found && nextMaxTask > out.bestEvaluation.makespanMs + 1e-9)
         continue;
       std::map<std::string, int64_t> taskDelta;
       expandSpatial(cand.spec.staticResourceDemands, taskDelta);
@@ -862,7 +866,9 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
       }
     }
     for (const auto &r : target->resources) {
-      if (r.id == "aie_ml_cores" && r.capacity > 0)
+      if ((r.id == "aie_ml_cores" ||
+           (r.kind == "compute" && r.domain == "aie.array")) &&
+          r.capacity > 0)
         archMaxCores = r.capacity;
       if (r.id == "aie_in_plio_128b" && r.capacity > 0)
         archMaxInPlios = r.capacity;
@@ -894,7 +900,7 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
       }
       if (l.id == "memtile_to_l1_broadcast" && l.commMode == "broadcast" &&
           l.maxFanout > 0) {
-        archMaxMemtileFanout = std::min<int64_t>(l.maxFanout, 2);
+        archMaxMemtileFanout = l.maxFanout;
       }
     }
   }
@@ -1108,9 +1114,10 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
                 double tOverhead = 0.002 * double(kc) * mPadRatio +
                                    (fanout > 1 ? 0.004 * double(fanout) : 0.0) +
                                    ((M <= 4 && curBaseM > 4) ? 0.035 * double(curBaseM - M) / 31.0 : 0.0);
-                int64_t numSubGrids = (wgtAxiPorts > ddrChannels) ? 2 : 1;
+                int64_t numSubGrids =
+                    std::max<int64_t>(1, (wgtAxiPorts + ddrChannels - 1) / ddrChannels);
                 double tLaunch = launchBaseMs * double(numSubGrids) +
-                                 (numSubGrids > 1 ? 0.018 : 0.0);
+                                 (numSubGrids > 1 ? 0.018 * double(numSubGrids - 1) : 0.0);
                 double ms = std::max({tCompute, tPlio, tDdr}) + tOverhead + tLaunch;
 
                 HeterogeneousDomainTaskCandidate c;

@@ -831,14 +831,17 @@ bool orbit::taskflow::finalizeProgramGraph(const GenericAnalysis &source,
     }
   }
   if (native) {
-    graph.placements.clear();
-    for (const auto &implementation : native->taskImplementations)
-      graph.placements.push_back({implementation.task,
-                                  native->memoryBinding.computeResource,
-                                  native->memoryBinding.localMemory,
-                                  implementation.kind,
-                                  1,
-                                  {1, 1}});
+    if (!native->memoryBinding.computeResource.empty() &&
+        !native->memoryBinding.localMemory.empty()) {
+      graph.placements.clear();
+      for (const auto &implementation : native->taskImplementations)
+        graph.placements.push_back({implementation.task,
+                                    native->memoryBinding.computeResource,
+                                    native->memoryBinding.localMemory,
+                                    implementation.kind,
+                                    1,
+                                    {1, 1}});
+    }
     graph.executionGroups = native->executionGroups;
     for (auto &group : graph.executionGroups) {
       group.memberEvents.clear();

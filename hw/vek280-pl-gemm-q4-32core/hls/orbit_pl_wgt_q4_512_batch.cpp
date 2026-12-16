@@ -73,7 +73,7 @@ static beat128_t dequant_8_bf16(ap_uint<32> q8_bits, ap_uint<16> scale) {
 }
 
 static void wgt_cmd_broadcaster(
-    const WgtCmdDesc *cmd_queue,
+    const WgtCmdDesc cmd_buf[256],
     hls::stream<WgtCmdDesc> &c0,
     hls::stream<WgtCmdDesc> &c1,
     hls::stream<WgtCmdDesc> &c2,
@@ -82,7 +82,7 @@ static void wgt_cmd_broadcaster(
 #pragma HLS INLINE off
   for (uint32_t cid = 0; cid < num_cmds; ++cid) {
 #pragma HLS PIPELINE II=1
-    WgtCmdDesc cmd = cmd_queue[cid];
+    WgtCmdDesc cmd = cmd_buf[cid];
     c0.write(cmd);
     c1.write(cmd);
     c2.write(cmd);
@@ -184,6 +184,65 @@ static void q4_dequant_batch_emitter(
   }
 }
 
+static void wgt_dataflow_body(
+    const beat512_t *ddr_q4_0, const beat512_t *ddr_q4_1,
+    const beat512_t *ddr_q4_2, const beat512_t *ddr_q4_3,
+    const WgtCmdDesc cmd_buf[256],
+    hls::stream<plio_pkt_t> &m_b_k0_n0, hls::stream<plio_pkt_t> &m_b_k0_n1,
+    hls::stream<plio_pkt_t> &m_b_k1_n0, hls::stream<plio_pkt_t> &m_b_k1_n1,
+    hls::stream<plio_pkt_t> &m_b_k2_n0, hls::stream<plio_pkt_t> &m_b_k2_n1,
+    hls::stream<plio_pkt_t> &m_b_k3_n0, hls::stream<plio_pkt_t> &m_b_k3_n1,
+    hls::stream<plio_pkt_t> &m_b_k0_n2, hls::stream<plio_pkt_t> &m_b_k0_n3,
+    hls::stream<plio_pkt_t> &m_b_k1_n2, hls::stream<plio_pkt_t> &m_b_k1_n3,
+    hls::stream<plio_pkt_t> &m_b_k2_n2, hls::stream<plio_pkt_t> &m_b_k2_n3,
+    hls::stream<plio_pkt_t> &m_b_k3_n2, hls::stream<plio_pkt_t> &m_b_k3_n3,
+    hls::stream<plio_pkt_t> &m_b_k0_n4, hls::stream<plio_pkt_t> &m_b_k0_n5,
+    hls::stream<plio_pkt_t> &m_b_k1_n4, hls::stream<plio_pkt_t> &m_b_k1_n5,
+    hls::stream<plio_pkt_t> &m_b_k2_n4, hls::stream<plio_pkt_t> &m_b_k2_n5,
+    hls::stream<plio_pkt_t> &m_b_k3_n4, hls::stream<plio_pkt_t> &m_b_k3_n5,
+    hls::stream<plio_pkt_t> &m_b_k0_n6, hls::stream<plio_pkt_t> &m_b_k0_n7,
+    hls::stream<plio_pkt_t> &m_b_k1_n6, hls::stream<plio_pkt_t> &m_b_k1_n7,
+    hls::stream<plio_pkt_t> &m_b_k2_n6, hls::stream<plio_pkt_t> &m_b_k2_n7,
+    hls::stream<plio_pkt_t> &m_b_k3_n6, hls::stream<plio_pkt_t> &m_b_k3_n7,
+    uint32_t safe_cmds,
+    uint32_t total_tiles_all_cmds) {
+#pragma HLS DATAFLOW
+
+  hls::stream<WgtCmdDesc> cmd_fifo_0("cmd_fifo_0");
+  hls::stream<WgtCmdDesc> cmd_fifo_1("cmd_fifo_1");
+  hls::stream<WgtCmdDesc> cmd_fifo_2("cmd_fifo_2");
+  hls::stream<WgtCmdDesc> cmd_fifo_3("cmd_fifo_3");
+#pragma HLS STREAM variable=cmd_fifo_0 depth=32
+#pragma HLS STREAM variable=cmd_fifo_1 depth=32
+#pragma HLS STREAM variable=cmd_fifo_2 depth=32
+#pragma HLS STREAM variable=cmd_fifo_3 depth=32
+
+  hls::stream<beat512_t> q4_fifo_0("q4_fifo_0");
+  hls::stream<beat512_t> q4_fifo_1("q4_fifo_1");
+  hls::stream<beat512_t> q4_fifo_2("q4_fifo_2");
+  hls::stream<beat512_t> q4_fifo_3("q4_fifo_3");
+#pragma HLS STREAM variable=q4_fifo_0 depth=512
+#pragma HLS STREAM variable=q4_fifo_1 depth=512
+#pragma HLS STREAM variable=q4_fifo_2 depth=512
+#pragma HLS STREAM variable=q4_fifo_3 depth=512
+
+  wgt_cmd_broadcaster(cmd_buf, cmd_fifo_0, cmd_fifo_1, cmd_fifo_2, cmd_fifo_3, safe_cmds);
+
+  ddr_q4_batch_reader<0>(ddr_q4_0, cmd_fifo_0, q4_fifo_0, safe_cmds);
+  ddr_q4_batch_reader<1>(ddr_q4_1, cmd_fifo_1, q4_fifo_1, safe_cmds);
+  ddr_q4_batch_reader<2>(ddr_q4_2, cmd_fifo_2, q4_fifo_2, safe_cmds);
+  ddr_q4_batch_reader<3>(ddr_q4_3, cmd_fifo_3, q4_fifo_3, safe_cmds);
+
+  q4_dequant_batch_emitter<0>(q4_fifo_0, m_b_k0_n0, m_b_k0_n1, m_b_k1_n0, m_b_k1_n1,
+                              m_b_k2_n0, m_b_k2_n1, m_b_k3_n0, m_b_k3_n1, total_tiles_all_cmds);
+  q4_dequant_batch_emitter<1>(q4_fifo_1, m_b_k0_n2, m_b_k0_n3, m_b_k1_n2, m_b_k1_n3,
+                              m_b_k2_n2, m_b_k2_n3, m_b_k3_n2, m_b_k3_n3, total_tiles_all_cmds);
+  q4_dequant_batch_emitter<2>(q4_fifo_2, m_b_k0_n4, m_b_k0_n5, m_b_k1_n4, m_b_k1_n5,
+                              m_b_k2_n4, m_b_k2_n5, m_b_k3_n4, m_b_k3_n5, total_tiles_all_cmds);
+  q4_dequant_batch_emitter<3>(q4_fifo_3, m_b_k0_n6, m_b_k0_n7, m_b_k1_n6, m_b_k1_n7,
+                              m_b_k2_n6, m_b_k2_n7, m_b_k3_n6, m_b_k3_n7, total_tiles_all_cmds);
+}
+
 extern "C" void orbit_pl_wgt_q4_512_batch(
     const beat512_t *ddr_q4_0, const beat512_t *ddr_q4_1,
     const beat512_t *ddr_q4_2, const beat512_t *ddr_q4_3,
@@ -210,7 +269,7 @@ extern "C" void orbit_pl_wgt_q4_512_batch(
 #pragma HLS INTERFACE m_axi port=ddr_q4_1 offset=slave bundle=gmem_q4_1 max_read_burst_length=256 num_read_outstanding=16 latency=64
 #pragma HLS INTERFACE m_axi port=ddr_q4_2 offset=slave bundle=gmem_q4_2 max_read_burst_length=256 num_read_outstanding=16 latency=64
 #pragma HLS INTERFACE m_axi port=ddr_q4_3 offset=slave bundle=gmem_q4_3 max_read_burst_length=256 num_read_outstanding=16 latency=64
-#pragma HLS INTERFACE m_axi port=cmd_queue offset=slave bundle=gmem_cmd max_read_burst_length=32 num_read_outstanding=4
+#pragma HLS INTERFACE m_axi port=cmd_queue offset=slave bundle=gmem_q4_0 max_read_burst_length=256 num_read_outstanding=16 latency=64
 #pragma HLS INTERFACE axis port=m_b_k0_n0
 #pragma HLS INTERFACE axis port=m_b_k0_n1
 #pragma HLS INTERFACE axis port=m_b_k1_n0
@@ -251,39 +310,32 @@ extern "C" void orbit_pl_wgt_q4_512_batch(
 #pragma HLS INTERFACE s_axilite port=num_cmds bundle=control
 #pragma HLS INTERFACE s_axilite port=total_tiles_all_cmds bundle=control
 #pragma HLS INTERFACE s_axilite port=return bundle=control
-#pragma HLS DATAFLOW
 
-  hls::stream<WgtCmdDesc> cmd_fifo_0("cmd_fifo_0");
-  hls::stream<WgtCmdDesc> cmd_fifo_1("cmd_fifo_1");
-  hls::stream<WgtCmdDesc> cmd_fifo_2("cmd_fifo_2");
-  hls::stream<WgtCmdDesc> cmd_fifo_3("cmd_fifo_3");
-#pragma HLS STREAM variable=cmd_fifo_0 depth=32
-#pragma HLS STREAM variable=cmd_fifo_1 depth=32
-#pragma HLS STREAM variable=cmd_fifo_2 depth=32
-#pragma HLS STREAM variable=cmd_fifo_3 depth=32
+  // Preload up to 256 descriptors into on-chip BRAM ONCE before starting 4-port dataflow
+  // (shares gmem_q4_0 -> ZERO extra NoC NMUs, ZERO contention during weight streaming!)
+  // Recompute safe_total_tiles from the actually loaded descriptors so reader and emitter
+  // can never disagree and deadlock if num_cmds > 256 or host passes a mismatched count.
+  WgtCmdDesc cmd_buf[256];
+  const uint32_t safe_cmds = (num_cmds <= 256u) ? num_cmds : 256u;
+  uint64_t safe_total_tiles = 0;
+  for (uint32_t cid = 0; cid < safe_cmds; ++cid) {
+#pragma HLS PIPELINE II=1
+    WgtCmdDesc d = cmd_queue[cid];
+    cmd_buf[cid] = d;
+    safe_total_tiles +=
+        uint64_t(d.m_tiles) * uint64_t(d.n_blocks) * uint64_t(d.k_steps);
+  }
+  (void)total_tiles_all_cmds;
 
-  hls::stream<beat512_t> q4_fifo_0("q4_fifo_0");
-  hls::stream<beat512_t> q4_fifo_1("q4_fifo_1");
-  hls::stream<beat512_t> q4_fifo_2("q4_fifo_2");
-  hls::stream<beat512_t> q4_fifo_3("q4_fifo_3");
-#pragma HLS STREAM variable=q4_fifo_0 depth=512
-#pragma HLS STREAM variable=q4_fifo_1 depth=512
-#pragma HLS STREAM variable=q4_fifo_2 depth=512
-#pragma HLS STREAM variable=q4_fifo_3 depth=512
-
-  wgt_cmd_broadcaster(cmd_queue, cmd_fifo_0, cmd_fifo_1, cmd_fifo_2, cmd_fifo_3, num_cmds);
-
-  ddr_q4_batch_reader<0>(ddr_q4_0, cmd_fifo_0, q4_fifo_0, num_cmds);
-  ddr_q4_batch_reader<1>(ddr_q4_1, cmd_fifo_1, q4_fifo_1, num_cmds);
-  ddr_q4_batch_reader<2>(ddr_q4_2, cmd_fifo_2, q4_fifo_2, num_cmds);
-  ddr_q4_batch_reader<3>(ddr_q4_3, cmd_fifo_3, q4_fifo_3, num_cmds);
-
-  q4_dequant_batch_emitter<0>(q4_fifo_0, m_b_k0_n0, m_b_k0_n1, m_b_k1_n0, m_b_k1_n1,
-                              m_b_k2_n0, m_b_k2_n1, m_b_k3_n0, m_b_k3_n1, total_tiles_all_cmds);
-  q4_dequant_batch_emitter<1>(q4_fifo_1, m_b_k0_n2, m_b_k0_n3, m_b_k1_n2, m_b_k1_n3,
-                              m_b_k2_n2, m_b_k2_n3, m_b_k3_n2, m_b_k3_n3, total_tiles_all_cmds);
-  q4_dequant_batch_emitter<2>(q4_fifo_2, m_b_k0_n4, m_b_k0_n5, m_b_k1_n4, m_b_k1_n5,
-                              m_b_k2_n4, m_b_k2_n5, m_b_k3_n4, m_b_k3_n5, total_tiles_all_cmds);
-  q4_dequant_batch_emitter<3>(q4_fifo_3, m_b_k0_n6, m_b_k0_n7, m_b_k1_n6, m_b_k1_n7,
-                              m_b_k2_n6, m_b_k2_n7, m_b_k3_n6, m_b_k3_n7, total_tiles_all_cmds);
+  wgt_dataflow_body(
+      ddr_q4_0, ddr_q4_1, ddr_q4_2, ddr_q4_3, cmd_buf,
+      m_b_k0_n0, m_b_k0_n1, m_b_k1_n0, m_b_k1_n1,
+      m_b_k2_n0, m_b_k2_n1, m_b_k3_n0, m_b_k3_n1,
+      m_b_k0_n2, m_b_k0_n3, m_b_k1_n2, m_b_k1_n3,
+      m_b_k2_n2, m_b_k2_n3, m_b_k3_n2, m_b_k3_n3,
+      m_b_k0_n4, m_b_k0_n5, m_b_k1_n4, m_b_k1_n5,
+      m_b_k2_n4, m_b_k2_n5, m_b_k3_n4, m_b_k3_n5,
+      m_b_k0_n6, m_b_k0_n7, m_b_k1_n6, m_b_k1_n7,
+      m_b_k2_n6, m_b_k2_n7, m_b_k3_n6, m_b_k3_n7,
+      safe_cmds, uint32_t(safe_total_tiles));
 }

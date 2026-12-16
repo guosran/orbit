@@ -185,8 +185,11 @@ bool orbit::taskflow::validateMemoryArchitecture(const StaticConfig &c,
   ids.clear();
   for (const auto &l : c.links) {
     auto r = resource(c, l.resource);
+    bool allowPeerSelfLink =
+        (l.commMode == "cascade" || l.commMode == "neighbor_shared");
     if (l.id.empty() || !ids.insert(l.id).second || !memory(c, l.source) ||
-        !memory(c, l.target) || l.source == l.target || !r ||
+        !memory(c, l.target) || (l.source == l.target && !allowPeerSelfLink) ||
+        !r ||
         (r->kind != "transfer" && r->kind != "communication") ||
         !domain(l.domain) || l.minBytes < 0 || l.maxBytes < l.minBytes ||
         l.temporaryBytes < 0 || !std::isfinite(l.latencyMs) ||
