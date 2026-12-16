@@ -386,6 +386,32 @@ orbit::taskflow::serializeMemoryArchitecture(const StaticConfig &c) {
     root["array_cols"] = c.arrayCols;
   if (c.arrayRows > 0)
     root["array_rows"] = c.arrayRows;
+  if (!c.conversions.empty()) {
+    A convs;
+    for (const auto &l : c.conversions)
+      convs.push_back(O{{"id", l.id},
+                        {"source", l.source},
+                        {"target", l.target},
+                        {"resource", l.resource},
+                        {"latency_ms", l.latencyMs},
+                        {"bandwidth_bytes_per_ms", l.bandwidthBytesPerMs},
+                        {"source_layout", l.sourceLayout},
+                        {"target_layout", l.targetLayout},
+                        {"source_dtype", l.sourceDtype},
+                        {"target_dtype", l.targetDtype}});
+    root["conversions"] = std::move(convs);
+  }
+  if (!c.synchronizations.empty()) {
+    A syncs;
+    for (const auto &l : c.synchronizations)
+      syncs.push_back(O{{"id", l.id},
+                        {"source", l.source},
+                        {"target", l.target},
+                        {"resource", l.resource},
+                        {"latency_ms", l.latencyMs},
+                        {"bandwidth_bytes_per_ms", l.bandwidthBytesPerMs}});
+    root["synchronizations"] = std::move(syncs);
+  }
   return root;
 }
 bool orbit::taskflow::parseMemoryArchitecture(const V &v, StaticConfig &c,
@@ -628,6 +654,39 @@ bool orbit::taskflow::parseMemoryArchitecture(const V &v, StaticConfig &c,
     }
     c.links.push_back(l);
   }
+  auto parseOptionalTransfers = [&](const char *key,
+                                    std::vector<StaticTransfer> &dst) -> bool {
+    const V *vArr = o->get(key);
+    if (!vArr)
+      return true;
+    const A *arr = vArr->getAsArray();
+    if (!arr)
+      return fail(e, std::string(key) + " must be array");
+    for (const auto &item : *arr) {
+      auto x = item.getAsObject();
+      if (!x)
+        return fail(e, std::string("invalid entry in ") + key);
+      StaticTransfer t;
+      t.id = string(*x, "id");
+      t.source = string(*x, "source");
+      t.target = string(*x, "target");
+      t.resource = string(*x, "resource");
+      t.domain = string(*x, "domain");
+      if (auto n = x->getNumber("latency_ms"))
+        t.latencyMs = *n;
+      if (auto n = x->getNumber("bandwidth_bytes_per_ms"))
+        t.bandwidthBytesPerMs = *n;
+      t.sourceLayout = string(*x, "source_layout");
+      t.targetLayout = string(*x, "target_layout");
+      t.sourceDtype = string(*x, "source_dtype");
+      t.targetDtype = string(*x, "target_dtype");
+      dst.push_back(std::move(t));
+    }
+    return true;
+  };
+  if (!parseOptionalTransfers("conversions", c.conversions) ||
+      !parseOptionalTransfers("synchronizations", c.synchronizations))
+    return false;
   return validateMemoryArchitecture(c, e);
 }
 GenericMemoryBinding::GenericMemoryBinding()

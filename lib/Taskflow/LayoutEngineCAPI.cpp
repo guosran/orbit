@@ -34,6 +34,9 @@ bool selectTarget(const char *name, TargetLayoutSpec &out) {
     out = TargetLayoutSpec::npu2();
     return true;
   }
+  std::string err;
+  if (TargetLayoutSpec::fromJsonFile(s, out, err))
+    return true;
   return false;
 }
 

@@ -482,8 +482,8 @@ bool orbit::taskflow::checkProgramGraphAIE(
   if (bad || !device || !named(device, "aie.device") ||
       cores.size() != herds.size())
     return reject("actual physical core ownership/count differs");
-  if (integer(device, "device") != 8)
-    return reject("actual target is not pinned NPU2");
+  if (integer(device, "device") < 0)
+    return reject("actual target has invalid AIE device enum");
   if (configures.empty()) {
     if (devices.size() != 1 || !runs.empty())
       return reject("unsupported unwrapped device structure");

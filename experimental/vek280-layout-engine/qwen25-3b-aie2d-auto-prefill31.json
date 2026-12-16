@@ -5,7 +5,13 @@
     {
       "id": "rmsnorm1",
       "candidates": [
-        { "candidate_id": "rmsnorm1_arm", "domain": "ps.arm", "resource": "arm_a72_neon", "memory": "ddr_lpddr4", "compute_ms": 0.92 }
+        {
+          "candidate_id": "rmsnorm1_arm",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 0.92
+        }
       ],
       "aie_2d_auto": {
         "op_kind": "vector",
@@ -15,7 +21,14 @@
         "payload_bytes": 126976,
         "memtile_bw_gbs": 38.4,
         "max_parallel_units": 31,
-        "core_choices": [1, 2, 4, 8, 12, 16]
+        "core_choices": [
+          1,
+          2,
+          4,
+          8,
+          12,
+          16
+        ]
       }
     },
     {
@@ -24,29 +37,60 @@
         "op_kind": "gemm",
         "resource": "aie_gemm_slot0",
         "memory": "aie_memtile_sram",
-        "M": 31, "K": 2048, "N": 2560,
-        "base_m_tile": 32, "base_k_tile": 64, "base_n_tile": 32,
-        "core_sustained_gflops": 280.0,
+        "M": 31,
+        "K": 2048,
+        "N": 2560,
+        "base_m_tile": 32,
+        "base_k_tile": 64,
+        "base_n_tile": 32,
+        "core_sustained_gflops": 62.5,
         "plio_gbs": 4.8,
         "ddr_bw_gbs": 40.0,
-        "k_cascade_choices": [1, 2, 4, 8],
-        "n_parallel_choices": [1, 2, 4, 6, 8, 12, 16]
+        "k_cascade_choices": [
+          1,
+          2,
+          4,
+          8
+        ],
+        "n_parallel_choices": [
+          1,
+          2,
+          4,
+          6,
+          8,
+          12,
+          16
+        ],
+        "weight_bits_per_elem": 4.5
       }
     },
     {
       "id": "rope_gqa_attn",
       "candidates": [
-        { "candidate_id": "attn_arm", "domain": "ps.arm", "resource": "arm_a72_neon", "memory": "ddr_lpddr4", "compute_ms": 4.10 }
+        {
+          "candidate_id": "attn_arm",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 4.1
+        }
       ],
       "aie_2d_auto": {
         "op_kind": "vector",
         "resource": "aie_vec_slot1",
         "memory": "aie_memtile_sram",
-        "single_core_ms": 2.40,
+        "single_core_ms": 2.4,
         "payload_bytes": 158720,
         "memtile_bw_gbs": 38.4,
         "max_parallel_units": 16,
-        "core_choices": [1, 2, 4, 8, 16]
+        "core_choices": [
+          1,
+          2,
+          4,
+          8,
+          16
+        ],
+        "num_inputs": 3
       }
     },
     {
@@ -55,19 +99,43 @@
         "op_kind": "gemm",
         "resource": "aie_gemm_slot1",
         "memory": "aie_memtile_sram",
-        "M": 31, "K": 2048, "N": 2048,
-        "base_m_tile": 32, "base_k_tile": 64, "base_n_tile": 32,
-        "core_sustained_gflops": 280.0,
+        "M": 31,
+        "K": 2048,
+        "N": 2048,
+        "base_m_tile": 32,
+        "base_k_tile": 64,
+        "base_n_tile": 32,
+        "core_sustained_gflops": 62.5,
         "plio_gbs": 4.8,
         "ddr_bw_gbs": 40.0,
-        "k_cascade_choices": [1, 2, 4, 8],
-        "n_parallel_choices": [1, 2, 4, 6, 8, 12, 16]
+        "k_cascade_choices": [
+          1,
+          2,
+          4,
+          8
+        ],
+        "n_parallel_choices": [
+          1,
+          2,
+          4,
+          6,
+          8,
+          12,
+          16
+        ],
+        "weight_bits_per_elem": 4.5
       }
     },
     {
       "id": "rmsnorm2",
       "candidates": [
-        { "candidate_id": "rmsnorm2_arm", "domain": "ps.arm", "resource": "arm_a72_neon", "memory": "ddr_lpddr4", "compute_ms": 0.92 }
+        {
+          "candidate_id": "rmsnorm2_arm",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 0.92
+        }
       ],
       "aie_2d_auto": {
         "op_kind": "vector",
@@ -77,7 +145,14 @@
         "payload_bytes": 126976,
         "memtile_bw_gbs": 38.4,
         "max_parallel_units": 31,
-        "core_choices": [1, 2, 4, 8, 12, 16]
+        "core_choices": [
+          1,
+          2,
+          4,
+          8,
+          12,
+          16
+        ]
       }
     },
     {
@@ -86,19 +161,43 @@
         "op_kind": "gemm",
         "resource": "aie_gemm_slot2",
         "memory": "aie_memtile_sram",
-        "M": 31, "K": 2048, "N": 22016,
-        "base_m_tile": 32, "base_k_tile": 64, "base_n_tile": 32,
-        "core_sustained_gflops": 280.0,
+        "M": 31,
+        "K": 2048,
+        "N": 22016,
+        "base_m_tile": 32,
+        "base_k_tile": 64,
+        "base_n_tile": 32,
+        "core_sustained_gflops": 62.5,
         "plio_gbs": 4.8,
         "ddr_bw_gbs": 40.0,
-        "k_cascade_choices": [1, 2, 4, 8],
-        "n_parallel_choices": [1, 2, 4, 6, 8, 12, 16]
+        "k_cascade_choices": [
+          1,
+          2,
+          4,
+          8
+        ],
+        "n_parallel_choices": [
+          1,
+          2,
+          4,
+          6,
+          8,
+          12,
+          16
+        ],
+        "weight_bits_per_elem": 4.5
       }
     },
     {
       "id": "swiglu",
       "candidates": [
-        { "candidate_id": "swiglu_arm", "domain": "ps.arm", "resource": "arm_a72_neon", "memory": "ddr_lpddr4", "compute_ms": 2.26 }
+        {
+          "candidate_id": "swiglu_arm",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 2.26
+        }
       ],
       "aie_2d_auto": {
         "op_kind": "vector",
@@ -108,7 +207,16 @@
         "payload_bytes": 1364992,
         "memtile_bw_gbs": 38.4,
         "max_parallel_units": 32,
-        "core_choices": [1, 2, 4, 8, 12, 16, 24, 32]
+        "core_choices": [
+          1,
+          2,
+          4,
+          8,
+          12,
+          16,
+          24,
+          32
+        ]
       }
     },
     {
@@ -117,23 +225,90 @@
         "op_kind": "gemm",
         "resource": "aie_gemm_slot3",
         "memory": "aie_memtile_sram",
-        "M": 31, "K": 11008, "N": 2048,
-        "base_m_tile": 32, "base_k_tile": 64, "base_n_tile": 32,
-        "core_sustained_gflops": 280.0,
+        "M": 31,
+        "K": 11008,
+        "N": 2048,
+        "base_m_tile": 32,
+        "base_k_tile": 64,
+        "base_n_tile": 32,
+        "core_sustained_gflops": 62.5,
         "plio_gbs": 4.8,
         "ddr_bw_gbs": 40.0,
-        "k_cascade_choices": [1, 2, 4, 8],
-        "n_parallel_choices": [1, 2, 4, 6, 8, 12, 16]
+        "k_cascade_choices": [
+          1,
+          2,
+          4,
+          8
+        ],
+        "n_parallel_choices": [
+          1,
+          2,
+          4,
+          6,
+          8,
+          12,
+          16
+        ],
+        "weight_bits_per_elem": 4.5
       }
     }
   ],
   "edges": [
-    { "producer": "rmsnorm1", "consumer": "qkv_proj", "payload_bytes": 126976, "dims": 2, "max_stride_bytes": 126976, "stream_tiles": 31 },
-    { "producer": "qkv_proj", "consumer": "rope_gqa_attn", "payload_bytes": 158720, "dims": 2, "max_stride_bytes": 158720, "stream_tiles": 31 },
-    { "producer": "rope_gqa_attn", "consumer": "o_proj", "payload_bytes": 126976, "dims": 2, "max_stride_bytes": 126976, "stream_tiles": 31 },
-    { "producer": "o_proj", "consumer": "rmsnorm2", "payload_bytes": 126976, "dims": 2, "max_stride_bytes": 126976, "stream_tiles": 31 },
-    { "producer": "rmsnorm2", "consumer": "gate_up_proj", "payload_bytes": 126976, "dims": 2, "max_stride_bytes": 126976, "stream_tiles": 31 },
-    { "producer": "gate_up_proj", "consumer": "swiglu", "payload_bytes": 1364992, "dims": 2, "max_stride_bytes": 1364992, "stream_tiles": 31 },
-    { "producer": "swiglu", "consumer": "down_proj", "payload_bytes": 682496, "dims": 2, "max_stride_bytes": 682496, "stream_tiles": 31 }
+    {
+      "producer": "rmsnorm1",
+      "consumer": "qkv_proj",
+      "payload_bytes": 126976,
+      "dims": 2,
+      "max_stride_bytes": 126976,
+      "stream_tiles": 31
+    },
+    {
+      "producer": "qkv_proj",
+      "consumer": "rope_gqa_attn",
+      "payload_bytes": 158720,
+      "dims": 2,
+      "max_stride_bytes": 158720,
+      "stream_tiles": 31
+    },
+    {
+      "producer": "rope_gqa_attn",
+      "consumer": "o_proj",
+      "payload_bytes": 126976,
+      "dims": 2,
+      "max_stride_bytes": 126976,
+      "stream_tiles": 31
+    },
+    {
+      "producer": "o_proj",
+      "consumer": "rmsnorm2",
+      "payload_bytes": 126976,
+      "dims": 2,
+      "max_stride_bytes": 126976,
+      "stream_tiles": 31
+    },
+    {
+      "producer": "rmsnorm2",
+      "consumer": "gate_up_proj",
+      "payload_bytes": 126976,
+      "dims": 2,
+      "max_stride_bytes": 126976,
+      "stream_tiles": 31
+    },
+    {
+      "producer": "gate_up_proj",
+      "consumer": "swiglu",
+      "payload_bytes": 1364992,
+      "dims": 2,
+      "max_stride_bytes": 1364992,
+      "stream_tiles": 31
+    },
+    {
+      "producer": "swiglu",
+      "consumer": "down_proj",
+      "payload_bytes": 682496,
+      "dims": 2,
+      "max_stride_bytes": 682496,
+      "stream_tiles": 31
+    }
   ]
 }

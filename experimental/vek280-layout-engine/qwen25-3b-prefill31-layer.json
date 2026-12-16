@@ -5,67 +5,184 @@
     {
       "id": "rmsnorm1",
       "candidates": [
-        { "candidate_id": "rmsnorm1_arm_neon", "domain": "ps.arm", "resource": "arm_a72_neon", "memory": "ddr_lpddr4", "compute_ms": 0.92 },
-        { "candidate_id": "rmsnorm1_pl_rtl", "domain": "pl.fabric", "resource": "pl_fabric_ip", "memory": "pl_uram_cache", "compute_ms": 0.045, "static_resource_demands": { "pl_lut": 8200, "pl_bram": 8, "pl_dsp58": 16 } }
+        {
+          "candidate_id": "rmsnorm1_arm_neon",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 0.92
+        }
       ]
     },
     {
       "id": "qkv_proj",
       "candidates": [
-        { "candidate_id": "qkv_arm_neon", "domain": "ps.arm", "resource": "arm_a72_neon", "memory": "ddr_lpddr4", "compute_ms": 38.0 },
-        { "candidate_id": "qkv_aie_32core", "domain": "aie.array", "resource": "aie_ml_32core", "memory": "aie_ml_l1", "compute_ms": 0.68 }
+        {
+          "candidate_id": "qkv_arm_neon",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 38.0
+        },
+        {
+          "candidate_id": "qkv_aie_32core",
+          "domain": "aie.array",
+          "resource": "aie_ml_32core",
+          "memory": "aie_ml_l1",
+          "compute_ms": 0.68
+        }
       ]
     },
     {
       "id": "rope_gqa_attn",
       "candidates": [
-        { "candidate_id": "attn_arm_neon", "domain": "ps.arm", "resource": "arm_a72_neon", "memory": "ddr_lpddr4", "compute_ms": 4.10 },
-        { "candidate_id": "attn_pl_streaming", "domain": "pl.fabric", "resource": "pl_fabric_ip", "memory": "pl_uram_cache", "compute_ms": 0.35, "static_resource_demands": { "pl_lut": 48000, "pl_bram": 64, "pl_uram": 32, "pl_dsp58": 128 } }
+        {
+          "candidate_id": "attn_arm_neon",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 4.1
+        }
       ]
     },
     {
       "id": "o_proj",
       "candidates": [
-        { "candidate_id": "o_arm_neon", "domain": "ps.arm", "resource": "arm_a72_neon", "memory": "ddr_lpddr4", "compute_ms": 31.0 },
-        { "candidate_id": "o_aie_32core", "domain": "aie.array", "resource": "aie_ml_32core", "memory": "aie_ml_l1", "compute_ms": 0.519 }
+        {
+          "candidate_id": "o_arm_neon",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 31.0
+        },
+        {
+          "candidate_id": "o_aie_32core",
+          "domain": "aie.array",
+          "resource": "aie_ml_32core",
+          "memory": "aie_ml_l1",
+          "compute_ms": 0.519
+        }
       ]
     },
     {
       "id": "rmsnorm2",
       "candidates": [
-        { "candidate_id": "rmsnorm2_arm_neon", "domain": "ps.arm", "resource": "arm_a72_neon", "memory": "ddr_lpddr4", "compute_ms": 0.92 },
-        { "candidate_id": "rmsnorm2_pl_rtl", "domain": "pl.fabric", "resource": "pl_fabric_ip", "memory": "pl_uram_cache", "compute_ms": 0.045, "static_resource_demands": { "pl_lut": 8200, "pl_bram": 8, "pl_dsp58": 16 } }
+        {
+          "candidate_id": "rmsnorm2_arm_neon",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 0.92
+        }
       ]
     },
     {
       "id": "gate_up_proj",
       "candidates": [
-        { "candidate_id": "gate_up_arm_neon", "domain": "ps.arm", "resource": "arm_a72_neon", "memory": "ddr_lpddr4", "compute_ms": 140.0 },
-        { "candidate_id": "gate_up_aie_32core", "domain": "aie.array", "resource": "aie_ml_32core", "memory": "aie_ml_l1", "compute_ms": 1.65 }
+        {
+          "candidate_id": "gate_up_arm_neon",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 140.0
+        },
+        {
+          "candidate_id": "gate_up_aie_32core",
+          "domain": "aie.array",
+          "resource": "aie_ml_32core",
+          "memory": "aie_ml_l1",
+          "compute_ms": 1.65
+        }
       ]
     },
     {
       "id": "swiglu",
       "candidates": [
-        { "candidate_id": "swiglu_arm_neon", "domain": "ps.arm", "resource": "arm_a72_neon", "memory": "ddr_lpddr4", "compute_ms": 2.26 },
-        { "candidate_id": "swiglu_pl_rtl", "domain": "pl.fabric", "resource": "pl_fabric_ip", "memory": "pl_uram_cache", "compute_ms": 0.12, "static_resource_demands": { "pl_lut": 11500, "pl_uram": 8, "pl_dsp58": 32 } }
+        {
+          "candidate_id": "swiglu_arm_neon",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 2.26
+        }
       ]
     },
     {
       "id": "down_proj",
       "candidates": [
-        { "candidate_id": "down_arm_neon", "domain": "ps.arm", "resource": "arm_a72_neon", "memory": "ddr_lpddr4", "compute_ms": 72.0 },
-        { "candidate_id": "down_aie_32core", "domain": "aie.array", "resource": "aie_ml_32core", "memory": "aie_ml_l1", "compute_ms": 1.108 }
+        {
+          "candidate_id": "down_arm_neon",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 72.0
+        },
+        {
+          "candidate_id": "down_aie_32core",
+          "domain": "aie.array",
+          "resource": "aie_ml_32core",
+          "memory": "aie_ml_l1",
+          "compute_ms": 1.108
+        }
       ]
     }
   ],
   "edges": [
-    { "producer": "rmsnorm1", "consumer": "qkv_proj", "payload_bytes": 126976, "dims": 2, "max_stride_bytes": 126976, "stream_tiles": 31 },
-    { "producer": "qkv_proj", "consumer": "rope_gqa_attn", "payload_bytes": 158720, "dims": 2, "max_stride_bytes": 158720, "stream_tiles": 31 },
-    { "producer": "rope_gqa_attn", "consumer": "o_proj", "payload_bytes": 126976, "dims": 2, "max_stride_bytes": 126976, "stream_tiles": 31 },
-    { "producer": "o_proj", "consumer": "rmsnorm2", "payload_bytes": 126976, "dims": 2, "max_stride_bytes": 126976, "stream_tiles": 31 },
-    { "producer": "rmsnorm2", "consumer": "gate_up_proj", "payload_bytes": 126976, "dims": 2, "max_stride_bytes": 126976, "stream_tiles": 31 },
-    { "producer": "gate_up_proj", "consumer": "swiglu", "payload_bytes": 1364992, "dims": 2, "max_stride_bytes": 1364992, "stream_tiles": 31 },
-    { "producer": "swiglu", "consumer": "down_proj", "payload_bytes": 682496, "dims": 2, "max_stride_bytes": 682496, "stream_tiles": 31 }
+    {
+      "producer": "rmsnorm1",
+      "consumer": "qkv_proj",
+      "payload_bytes": 126976,
+      "dims": 2,
+      "max_stride_bytes": 126976,
+      "stream_tiles": 31
+    },
+    {
+      "producer": "qkv_proj",
+      "consumer": "rope_gqa_attn",
+      "payload_bytes": 158720,
+      "dims": 2,
+      "max_stride_bytes": 158720,
+      "stream_tiles": 31
+    },
+    {
+      "producer": "rope_gqa_attn",
+      "consumer": "o_proj",
+      "payload_bytes": 126976,
+      "dims": 2,
+      "max_stride_bytes": 126976,
+      "stream_tiles": 31
+    },
+    {
+      "producer": "o_proj",
+      "consumer": "rmsnorm2",
+      "payload_bytes": 126976,
+      "dims": 2,
+      "max_stride_bytes": 126976,
+      "stream_tiles": 31
+    },
+    {
+      "producer": "rmsnorm2",
+      "consumer": "gate_up_proj",
+      "payload_bytes": 126976,
+      "dims": 2,
+      "max_stride_bytes": 126976,
+      "stream_tiles": 31
+    },
+    {
+      "producer": "gate_up_proj",
+      "consumer": "swiglu",
+      "payload_bytes": 1364992,
+      "dims": 2,
+      "max_stride_bytes": 1364992,
+      "stream_tiles": 31
+    },
+    {
+      "producer": "swiglu",
+      "consumer": "down_proj",
+      "payload_bytes": 682496,
+      "dims": 2,
+      "max_stride_bytes": 682496,
+      "stream_tiles": 31
+    }
   ]
 }

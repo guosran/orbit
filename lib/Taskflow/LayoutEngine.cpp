@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <numeric>
@@ -314,6 +316,91 @@ TargetLayoutSpec TargetLayoutSpec::npu2() {
   s.bdSetupUs = 0.9;
   s.burstEfficiencyFloor = 0.25;
   return s;
+}
+
+bool TargetLayoutSpec::fromJsonFile(const std::string &path,
+                                    TargetLayoutSpec &out,
+                                    std::string &error) {
+  std::ifstream ifs(path);
+  if (!ifs) {
+    error = "Failed to open target architecture JSON: " + path;
+    return false;
+  }
+  std::string text((std::istreambuf_iterator<char>(ifs)),
+                   std::istreambuf_iterator<char>());
+
+  auto findNum = [&](const std::string &key, double &val) -> bool {
+    std::string pat = "\"" + key + "\"";
+    size_t pos = text.find(pat);
+    if (pos == std::string::npos)
+      return false;
+    pos = text.find(':', pos + pat.size());
+    if (pos == std::string::npos)
+      return false;
+    ++pos;
+    while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\n'))
+      ++pos;
+    char *endPtr = nullptr;
+    double parsed = std::strtod(text.c_str() + pos, &endPtr);
+    if (endPtr == text.c_str() + pos)
+      return false;
+    val = parsed;
+    return true;
+  };
+  auto findStr = [&](const std::string &key, std::string &val) -> bool {
+    std::string pat = "\"" + key + "\"";
+    size_t pos = text.find(pat);
+    if (pos == std::string::npos)
+      return false;
+    pos = text.find(':', pos + pat.size());
+    if (pos == std::string::npos)
+      return false;
+    size_t q1 = text.find('"', pos + 1);
+    if (q1 == std::string::npos)
+      return false;
+    size_t q2 = text.find('"', q1 + 1);
+    if (q2 == std::string::npos)
+      return false;
+    val = text.substr(q1 + 1, q2 - q1 - 1);
+    return true;
+  };
+
+  out = TargetLayoutSpec::npu1();
+  std::string name;
+  if (findStr("name", name) && !name.empty())
+    out.name = name;
+  else
+    out.name = path;
+
+  double cols = 0, rows = 0;
+  if (findNum("array_cols", cols) && cols > 0)
+    out.columns = static_cast<uint32_t>(cols);
+  if (findNum("array_rows", rows) && rows > 0)
+    out.coreRows = static_cast<uint32_t>(rows);
+  out.memTileRows = (out.columns >= 16) ? 2u : 1u;
+  out.totalRows = 1u + out.memTileRows + out.coreRows;
+  out.shimNocColumns.clear();
+  for (uint32_t c = 0; c < out.columns; ++c)
+    out.shimNocColumns.push_back(c);
+
+  double bwBpMs = 0;
+  if (findNum("bandwidth_bytes_per_ms", bwBpMs) && bwBpMs > 0)
+    out.ddrBandwidthGBs = bwBpMs / 1e6;
+  double maxDims = 0;
+  if (findNum("max_dims", maxDims) && maxDims >= 2) {
+    out.shimBd.maxTotalDims = static_cast<uint32_t>(maxDims);
+    out.shimBd.maxInnerDims = std::max<uint32_t>(1u, out.shimBd.maxTotalDims - 1u);
+  }
+  double maxStride = 0;
+  if (findNum("max_stride_bytes", maxStride) && maxStride > 0) {
+    uint64_t words = static_cast<uint64_t>(maxStride) / 4ULL;
+    uint32_t bits = 0;
+    while ((uint64_t(1) << bits) < words && bits < 32)
+      ++bits;
+    if (bits > 0)
+      out.shimBd.stepBits = bits;
+  }
+  return true;
 }
 
 AccessPatternWalk foldAffineWalk(const AccessPatternWalk &walk) {

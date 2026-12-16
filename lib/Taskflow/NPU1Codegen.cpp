@@ -1,72 +1,99 @@
 #include "Taskflow/NPU1Codegen.h"
+#include "Taskflow/StaticMapping.h"
+
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/DialectRegistry.h"
+#include "mlir/IR/MLIRContext.h"
+#include "mlir/Parser/Parser.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <limits>
-#include <regex>
 #include <sstream>
 
 namespace fs = std::filesystem;
 
 namespace taskflow {
 
+static std::string mlirTypeName(mlir::Type ty) {
+  std::string s;
+  llvm::raw_string_ostream os(s);
+  ty.print(os);
+  return s;
+}
+
 bool parseAmoebaTaskflowMatmuls(const std::string &mlirPath,
                                 std::vector<TaskflowMatmulOp> &ops,
                                 std::string &error) {
-  std::ifstream ifs(mlirPath);
-  if (!ifs) {
-    error = "Failed to open Taskflow MLIR file: " + mlirPath;
+  mlir::DialectRegistry registry;
+  registry.insert<mlir::func::FuncDialect, mlir::arith::ArithDialect,
+                  mlir::memref::MemRefDialect>();
+  mlir::MLIRContext ctx(registry);
+  ctx.allowUnregisteredDialects();
+
+  auto module = mlir::parseSourceFile<mlir::ModuleOp>(mlirPath, &ctx);
+  if (!module) {
+    error = "Failed to parse MLIR file: " + mlirPath;
     return false;
-  }
-  std::stringstream buf;
-  buf << ifs.rdbuf();
-  std::string text = buf.str();
-
-  // Match taskflow.task @Name ... linalg.matmul ins(..., ... : tensor<MxKxTy>, tensor<KxNxTy>) outs(... : tensor<MxNxOutTy>)
-  std::regex taskRe(R"(taskflow\.task\s+@([A-Za-z0-9_]+))");
-  std::regex matmulRe(
-      R"(linalg\.matmul\s+ins\([^:]+:\s*tensor<(\d+)x(\d+)x(bf16|f32)>,\s*tensor<(\d+)x(\d+)x(bf16|f32)>\)\s*outs\([^:]+:\s*tensor<(\d+)x(\d+)x(bf16|f32)>\))");
-
-  std::vector<std::pair<size_t, std::string>> taskNames;
-  for (std::sregex_iterator it(text.begin(), text.end(), taskRe), end; it != end; ++it) {
-    taskNames.emplace_back(static_cast<size_t>((*it).position()), (*it)[1].str());
   }
 
   ops.clear();
-  for (std::sregex_iterator it(text.begin(), text.end(), matmulRe), end; it != end; ++it) {
-    const auto &m = *it;
-    int64_t M = std::stoll(m[1].str());
-    int64_t K1 = std::stoll(m[2].str());
-    std::string inTy = m[3].str();
-    int64_t K2 = std::stoll(m[4].str());
-    int64_t N = std::stoll(m[5].str());
-    int64_t M2 = std::stoll(m[7].str());
-    int64_t N2 = std::stoll(m[8].str());
-    std::string outTy = m[9].str();
+  std::string walkErr;
+  module->walk([&](mlir::Operation *op) {
+    if (op->getName().getStringRef() != "linalg.matmul")
+      return;
+    if (op->getNumOperands() < 3) {
+      walkErr = "linalg.matmul has fewer than 3 operands in " + mlirPath;
+      return;
+    }
+    auto aTy = llvm::dyn_cast<mlir::ShapedType>(op->getOperand(0).getType());
+    auto bTy = llvm::dyn_cast<mlir::ShapedType>(op->getOperand(1).getType());
+    auto cTy = llvm::dyn_cast<mlir::ShapedType>(op->getOperand(2).getType());
+    if (!aTy || !bTy || !cTy || !aTy.hasStaticShape() || !bTy.hasStaticShape() ||
+        !cTy.hasStaticShape() || aTy.getRank() != 2 || bTy.getRank() != 2 ||
+        cTy.getRank() != 2) {
+      walkErr = "linalg.matmul operands must be static 2D shaped types in " + mlirPath;
+      return;
+    }
+    int64_t M = aTy.getDimSize(0), K1 = aTy.getDimSize(1);
+    int64_t K2 = bTy.getDimSize(0), N = bTy.getDimSize(1);
+    int64_t M2 = cTy.getDimSize(0), N2 = cTy.getDimSize(1);
     if (K1 != K2 || M != M2 || N != N2) {
-      error = "Dimension mismatch in linalg.matmul inside " + mlirPath;
-      return false;
+      walkErr = "Dimension mismatch in linalg.matmul inside " + mlirPath;
+      return;
     }
     std::string tname = "Task_" + std::to_string(ops.size());
-    size_t pos = static_cast<size_t>(m.position());
-    for (const auto &tn : taskNames) {
-      if (tn.first < pos)
-        tname = tn.second;
+    for (mlir::Operation *p = op->getParentOp(); p; p = p->getParentOp()) {
+      if (p->getName().getStringRef() == "taskflow.task") {
+        if (auto sym = p->getAttrOfType<mlir::StringAttr>("sym_name"))
+          tname = sym.getValue().str();
+        break;
+      }
     }
-    TaskflowMatmulOp op;
-    op.taskName = tname;
-    op.M = M;
-    op.K = K1;
-    op.N = N;
-    op.inType = inTy;
-    op.outType = outTy;
-    ops.push_back(op);
-  }
+    TaskflowMatmulOp m;
+    m.taskName = tname;
+    m.M = M;
+    m.K = K1;
+    m.N = N;
+    m.inType = mlirTypeName(aTy.getElementType());
+    m.outType = mlirTypeName(cTy.getElementType());
+    ops.push_back(std::move(m));
+  });
 
+  if (!walkErr.empty()) {
+    error = walkErr;
+    return false;
+  }
   if (ops.empty()) {
-    error = "No linalg.matmul found inside Taskflow MLIR: " + mlirPath;
+    error = "No linalg.matmul found inside MLIR: " + mlirPath;
     return false;
   }
   return true;
@@ -74,14 +101,54 @@ bool parseAmoebaTaskflowMatmuls(const std::string &mlirPath,
 
 bool searchOptimalNPU1Schedule(const TaskflowMatmulOp &op,
                                NPU1SchedulePlan &bestPlan,
-                               std::string &error) {
-  constexpr int64_t kAie2LocalSramBytes = 65536;
+                               std::string &error,
+                               const orbit::taskflow::StaticConfig *target) {
+  int64_t kLocalSramBytes = 65536;
   constexpr int64_t kStackBytes = 1024;
   constexpr int64_t kMaxBdSize3 = 64;
   constexpr int64_t kMaxBdSizeInner = 1023;
-  constexpr int64_t kMaxBdStrideBytes = 4 * 1024 * 1024; // 4 MiB (20-bit word stride)
-  constexpr int64_t nRows = 4;
-  constexpr int64_t nCols = 4;
+  int64_t kMaxBdStrideBytes = 4 * 1024 * 1024;
+  int64_t nRows = 4;
+  int64_t nCols = 4;
+  double peakTflops = 1.65;
+  double hostBwGBs = 44.0;
+  std::string deviceName = "npu1";
+
+  if (target) {
+    if (target->arrayRows > 0) nRows = target->arrayRows;
+    if (target->arrayCols > 0) nCols = target->arrayCols;
+    for (const auto &d : target->domains) {
+      if (d.kind == "spatial_array") {
+        if (auto it = d.coordinates.find("rows"); it != d.coordinates.end() && it->second > 0)
+          nRows = it->second;
+        if (auto it = d.coordinates.find("cols"); it != d.coordinates.end() && it->second > 0)
+          nCols = it->second;
+      }
+    }
+    for (const auto &m : target->memories) {
+      if ((m.kind.find("l1") != std::string::npos ||
+           m.kind.find("local") != std::string::npos ||
+           m.id.find("l1") != std::string::npos) &&
+          m.capacityBytes > 0) {
+        kLocalSramBytes = m.capacityBytes;
+      }
+      if ((m.kind.find("ddr") != std::string::npos ||
+           m.kind.find("system") != std::string::npos ||
+           m.kind.find("dram") != std::string::npos) &&
+          m.bandwidthBytesPerMs > 0.0) {
+        hostBwGBs = m.bandwidthBytesPerMs / 1e6;
+      }
+    }
+    for (const auto &l : target->links) {
+      if (l.maxStrideBytes > 0)
+        kMaxBdStrideBytes = std::min(kMaxBdStrideBytes, l.maxStrideBytes);
+    }
+    if (target->clockFreqMHz > 0.0)
+      peakTflops = (target->clockFreqMHz / 1000.0) * double(nRows * nCols) * 0.103;
+    if (target->name.find("npu2") != std::string::npos ||
+        target->name.find("aie2p") != std::string::npos)
+      deviceName = "npu2";
+  }
 
   const int64_t inBytes = (op.inType == "bf16") ? 2 : 4;
   const int64_t outBytes = (op.outType == "bf16") ? 2 : 4;
@@ -99,7 +166,7 @@ bool searchOptimalNPU1Schedule(const TaskflowMatmulOp &op,
     if (op.M % (tc.m * nRows) != 0 || op.K % tc.k != 0 || op.N % (tc.n * nCols) != 0)
       continue;
     int64_t l1Bytes = 2 * (tc.m * tc.k * inBytes + tc.k * tc.n * inBytes + tc.m * tc.n * outBytes) + kStackBytes;
-    if (l1Bytes > kAie2LocalSramBytes) {
+    if (l1Bytes > kLocalSramBytes) {
       rejSram += 4;
       continue;
     }
@@ -108,12 +175,13 @@ bool searchOptimalNPU1Schedule(const TaskflowMatmulOp &op,
     int64_t K_div_k = op.K / tc.k;
     int64_t N_blocks = op.N / (tc.n * nCols);
     int64_t n_block = tc.n * nCols;
-    int64_t half_n_block = tc.n * 2;
+    int64_t half_n_block = tc.n * std::max<int64_t>(1, nCols / 2);
 
     for (bool bPacked5D : {false, true}) {
       for (bool dualPort : {false, true}) {
         evaluated++;
-        // Row-major B uses 1+1 ShimDMA in canonical IRON form; skip dualPort+rowMajor
+        if (dualPort && (nRows < 2 || nCols < 2 || (nRows % 2 != 0) || (nCols % 2 != 0)))
+          continue;
         if (!bPacked5D && dualPort)
           continue;
 
@@ -155,7 +223,7 @@ bool searchOptimalNPU1Schedule(const TaskflowMatmulOp &op,
         double aBytes = static_cast<double>(M_blocks * N_blocks) * static_cast<double>(op.M / M_blocks) * op.K * inBytes;
         double bBytes = static_cast<double>(M_blocks) * op.K * op.N * inBytes;
         double cBytes = static_cast<double>(op.M) * op.N * outBytes;
-        double bwGBs = dualPort ? 44.0 : 22.0;
+        double bwGBs = dualPort ? hostBwGBs : (hostBwGBs * 0.5);
         if (!bPacked5D)
           bwGBs *= (op.N >= 2048 ? 0.58 : 0.85);
         double dmaMs = ((aBytes + bBytes + cBytes) / (bwGBs * 1e9)) * 1e3;
@@ -167,6 +235,7 @@ bool searchOptimalNPU1Schedule(const TaskflowMatmulOp &op,
         if (totalMs < bestScore) {
           bestScore = totalMs;
           found = true;
+          bestPlan.deviceName = deviceName;
           bestPlan.m = tc.m;
           bestPlan.k = tc.k;
           bestPlan.n = tc.n;
@@ -227,7 +296,7 @@ bool emitNPU1AieMlir(const TaskflowMatmulOp &op,
 
   std::ostringstream os;
   os << "module {\n";
-  os << "  aie.device(npu1) {\n";
+  os << "  aie.device(" << plan.deviceName << ") {\n";
 
   // 1. Tiles: 4x4 compute, 4 MemTiles, 4 ShimTiles
   for (int64_t col = 0; col < nCols; ++col) {
@@ -253,35 +322,49 @@ bool emitNPU1AieMlir(const TaskflowMatmulOp &op,
         << "<size = " << r << ", stride = " << n << ">, "
         << "<size = " << t << ", stride = 1>]";
 
-  // 2. ObjectFifos (2+2 port-balanced across the 4 MemTiles/ShimTiles)
-  // A: col 0 feeds rows 0,1; col 1 feeds rows 2,3
-  for (int64_t h = 0; h < 2; ++h) {
+  // 2. ObjectFifos (honors plan.dualPortShim: 2+2 dual-port or 1+1 single-port)
+  const int64_t numShimPorts = plan.dualPortShim ? 2 : 1;
+  const int64_t rowsPerPort = nRows / numShimPorts;
+  const int64_t colsPerPort = nCols / numShimPorts;
+  for (int64_t h = 0; h < numShimPorts; ++h) {
     os << "    aie.objectfifo @inA_" << h << "(%shim_noc_tile_" << h << "_0, {%mem_tile_" << h
-       << "_1}, 2 : i32) : !aie.objectfifo<memref<" << (m * k * 2) << "x" << inTy << ">>\n";
-    for (int64_t rOff = 0; rOff < 2; ++rOff) {
-      int64_t row = h * 2 + rOff;
+       << "_1}, 2 : i32) : !aie.objectfifo<memref<" << (m * k * rowsPerPort) << "x" << inTy << ">>\n";
+    for (int64_t rOff = 0; rOff < rowsPerPort; ++rOff) {
+      int64_t row = h * rowsPerPort + rOff;
       os << "    aie.objectfifo @memA_" << row << "(%mem_tile_" << h << "_1 dimensionsToStream "
-         << aDims.str() << ", {%tile_0_" << (row + 2) << ", %tile_1_" << (row + 2)
-         << ", %tile_2_" << (row + 2) << ", %tile_3_" << (row + 2)
-         << "}, 2 : i32) : !aie.objectfifo<memref<" << m << "x" << k << "x" << inTy << ">>\n";
+         << aDims.str() << ", {";
+      for (int64_t c = 0; c < nCols; ++c)
+        os << (c ? ", " : "") << "%tile_" << c << "_" << (row + 2);
+      os << "}, 2 : i32) : !aie.objectfifo<memref<" << m << "x" << k << "x" << inTy << ">>\n";
     }
-    os << "    aie.objectfifo.link [@inA_" << h << "] -> [@memA_" << (h * 2) << ", @memA_" << (h * 2 + 1)
-       << "]([] [0, " << (m * k) << "])\n";
+    os << "    aie.objectfifo.link [@inA_" << h << "] -> [";
+    for (int64_t rOff = 0; rOff < rowsPerPort; ++rOff)
+      os << (rOff ? ", " : "") << "@memA_" << (h * rowsPerPort + rOff);
+    os << "]([] [";
+    for (int64_t rOff = 0; rOff < rowsPerPort; ++rOff)
+      os << (rOff ? ", " : "") << (rOff * m * k);
+    os << "])\n";
   }
 
-  // B: col 2 feeds cols 0,1; col 3 feeds cols 2,3
-  for (int64_t h = 0; h < 2; ++h) {
-    int64_t shimCol = 2 + h;
+  for (int64_t h = 0; h < numShimPorts; ++h) {
+    int64_t shimCol = plan.dualPortShim ? (2 + h) : std::min<int64_t>(1, nCols - 1);
     os << "    aie.objectfifo @inB_" << h << "(%shim_noc_tile_" << shimCol << "_0, {%mem_tile_" << shimCol
-       << "_1}, 2 : i32) : !aie.objectfifo<memref<" << (k * n * 2) << "x" << inTy << ">>\n";
-    for (int64_t cOff = 0; cOff < 2; ++cOff) {
-      int64_t col = h * 2 + cOff;
+       << "_1}, 2 : i32) : !aie.objectfifo<memref<" << (k * n * colsPerPort) << "x" << inTy << ">>\n";
+    for (int64_t cOff = 0; cOff < colsPerPort; ++cOff) {
+      int64_t col = h * colsPerPort + cOff;
       os << "    aie.objectfifo @memB_" << col << "(%mem_tile_" << shimCol << "_1 dimensionsToStream "
-         << bDims.str() << ", {%tile_" << col << "_2, %tile_" << col << "_3, %tile_" << col
-         << "_4, %tile_" << col << "_5}, 2 : i32) : !aie.objectfifo<memref<" << k << "x" << n << "x" << inTy << ">>\n";
+         << bDims.str() << ", {";
+      for (int64_t r = 0; r < nRows; ++r)
+        os << (r ? ", " : "") << "%tile_" << col << "_" << (r + 2);
+      os << "}, 2 : i32) : !aie.objectfifo<memref<" << k << "x" << n << "x" << inTy << ">>\n";
     }
-    os << "    aie.objectfifo.link [@inB_" << h << "] -> [@memB_" << (h * 2) << ", @memB_" << (h * 2 + 1)
-       << "]([] [0, " << (k * n) << "])\n";
+    os << "    aie.objectfifo.link [@inB_" << h << "] -> [";
+    for (int64_t cOff = 0; cOff < colsPerPort; ++cOff)
+      os << (cOff ? ", " : "") << "@memB_" << (h * colsPerPort + cOff);
+    os << "]([] [";
+    for (int64_t cOff = 0; cOff < colsPerPort; ++cOff)
+      os << (cOff ? ", " : "") << (cOff * k * n);
+    os << "])\n";
   }
 
   // C: each column joins its 4 rows into MemTile(col,1) -> ShimTile(col,0)
@@ -340,45 +423,49 @@ bool emitNPU1AieMlir(const TaskflowMatmulOp &op,
     }
   }
 
-  // 4. Runtime sequence: ORBIT barrier-free continuous DMA stream when M_blocks <= 4 & singleBdB!
+  // 4. Runtime sequence: honors plan.bPacked5D, plan.dualPortShim, and plan.barrierFreeStream
   const int64_t inBytes = (inTy == "bf16") ? 2 : 4;
-  const int64_t halfTotalB = (K * N) / 2;
-  const bool singleBdB = (K * half_n_block * inBytes <= 4 * 1024 * 1024) && (N_blocks <= 64);
+  const int64_t portMBlock = m * rowsPerPort;
+  const int64_t portNBlock = n * colsPerPort;
+  const int64_t halfTotalB = (K * N) / numShimPorts;
+  const bool singleBdB = plan.bPacked5D && (K * portNBlock * inBytes <= 4 * 1024 * 1024) && (N_blocks <= 64);
   const int64_t nbChunk = singleBdB ? N_blocks : 4;
   const bool barrierFree = plan.barrierFreeStream && singleBdB && (M_blocks <= 4);
 
+  const std::string arg1Memref = plan.bPacked5D
+      ? ("memref<" + std::to_string(K * N) + "x" + inTy + ">")
+      : ("memref<" + std::to_string(K) + "x" + std::to_string(N) + "x" + inTy + ">");
   os << "    aiex.runtime_sequence(%arg0: memref<" << M << "x" << K << "x" << inTy
-     << ">, %arg1: memref<" << (K * N) << "x" << inTy
-     << ">, %arg2: memref<" << M << "x" << N << "x" << outTy << ">) {\n";
+     << ">, %arg1: " << arg1Memref
+     << ", %arg2: memref<" << M << "x" << N << "x" << outTy << ">) {\n";
 
   int taskId = 0;
   if (barrierFree) {
-    // ZERO inter-M-block pipeline-drain barrier: enqueue all M_blocks back-to-back!
     std::vector<int> freeTasks;
     std::vector<int> finalOutTasks;
     for (int64_t mb = 0; mb < M_blocks; ++mb) {
       bool isLastMb = (mb == M_blocks - 1);
-      for (int64_t h = 0; h < 2; ++h) {
+      for (int64_t h = 0; h < numShimPorts; ++h) {
         int id = taskId++;
-        int64_t offA = (mb * m_block + h * half_m_block) * K;
+        int64_t offA = (mb * m_block + h * portMBlock) * K;
         os << "      %t" << id << " = aiex.dma_configure_task_for @inA_" << h << " {\n";
         os << "        aie.dma_bd(%arg0 : memref<" << M << "x" << K << "x" << inTy << ">, " << offA << ", "
-           << (K * half_m_block) << ", [<size = " << N_blocks << ", stride = 0>, <size = " << K_div_k
-           << ", stride = " << k << ">, <size = " << half_m_block << ", stride = " << K
+           << (K * portMBlock) << ", [<size = " << N_blocks << ", stride = 0>, <size = " << K_div_k
+           << ", stride = " << k << ">, <size = " << portMBlock << ", stride = " << K
            << ">, <size = " << k << ", stride = 1>]) {burst_length = 0 : i32}\n";
         os << "        aie.end\n";
         os << "      } {repeat_count = " << (N_blocks - 1) << " : i32}\n";
         os << "      aiex.dma_start_task(%t" << id << ")\n";
         freeTasks.push_back(id);
       }
-      for (int64_t h = 0; h < 2; ++h) {
+      for (int64_t h = 0; h < numShimPorts; ++h) {
         int id = taskId++;
         int64_t offB = h * halfTotalB;
         os << "      %t" << id << " = aiex.dma_configure_task_for @inB_" << h << " {\n";
-        os << "        aie.dma_bd(%arg1 : memref<" << (K * N) << "x" << inTy << ">, " << offB << ", "
-           << (K * half_n_block) << ", [<size = " << N_blocks << ", stride = " << (K * half_n_block)
-           << ">, <size = " << K_div_k << ", stride = " << (k * half_n_block)
-           << ">, <size = " << (k * 2) << ", stride = " << n << ">, <size = " << n
+        os << "        aie.dma_bd(%arg1 : " << arg1Memref << ", " << offB << ", "
+           << (K * portNBlock) << ", [<size = " << N_blocks << ", stride = " << (K * portNBlock)
+           << ">, <size = " << K_div_k << ", stride = " << (k * portNBlock)
+           << ">, <size = " << (k * colsPerPort) << ", stride = " << n << ">, <size = " << n
            << ", stride = 1>]) {burst_length = 0 : i32}\n";
         os << "        aie.end\n";
         os << "      } {repeat_count = " << (N_blocks - 1) << " : i32}\n";
@@ -408,49 +495,63 @@ bool emitNPU1AieMlir(const TaskflowMatmulOp &op,
     for (int id : freeTasks)
       os << "      aiex.dma_free_task(%t" << id << ")\n";
   } else {
-    // Chunked streaming for very wide N (e.g., N=11008) where B exceeds 4-deep queue
     for (int64_t mb = 0; mb < M_blocks; ++mb) {
       for (int64_t nb0 = 0; nb0 < N_blocks; nb0 += nbChunk) {
         int64_t nbCnt = std::min(nbChunk, N_blocks - nb0);
         std::vector<int> freeTasks, waitTasks;
-        for (int64_t h = 0; h < 2; ++h) {
+        for (int64_t h = 0; h < numShimPorts; ++h) {
           int id = taskId++;
-          int64_t offA = (mb * m_block + h * half_m_block) * K;
+          int64_t offA = (mb * m_block + h * portMBlock) * K;
           os << "      %t" << id << " = aiex.dma_configure_task_for @inA_" << h << " {\n";
           os << "        aie.dma_bd(%arg0 : memref<" << M << "x" << K << "x" << inTy << ">, " << offA << ", "
-             << (K * half_m_block) << ", [<size = " << nbCnt << ", stride = 0>, <size = " << K_div_k
-             << ", stride = " << k << ">, <size = " << half_m_block << ", stride = " << K
+             << (K * portMBlock) << ", [<size = " << nbCnt << ", stride = 0>, <size = " << K_div_k
+             << ", stride = " << k << ">, <size = " << portMBlock << ", stride = " << K
              << ">, <size = " << k << ", stride = 1>]) {burst_length = 0 : i32}\n";
           os << "        aie.end\n";
           os << "      } {repeat_count = " << (nbCnt - 1) << " : i32}\n";
           os << "      aiex.dma_start_task(%t" << id << ")\n";
           freeTasks.push_back(id);
         }
-        for (int64_t h = 0; h < 2; ++h) {
+        for (int64_t h = 0; h < numShimPorts; ++h) {
           if (singleBdB) {
             int id = taskId++;
-            int64_t offB = h * halfTotalB + nb0 * K * half_n_block;
+            int64_t offB = h * halfTotalB + nb0 * K * portNBlock;
             os << "      %t" << id << " = aiex.dma_configure_task_for @inB_" << h << " {\n";
-            os << "        aie.dma_bd(%arg1 : memref<" << (K * N) << "x" << inTy << ">, " << offB << ", "
-               << (K * half_n_block) << ", [<size = " << nbCnt << ", stride = " << (K * half_n_block)
-               << ">, <size = " << K_div_k << ", stride = " << (k * half_n_block)
-               << ">, <size = " << (k * 2) << ", stride = " << n << ">, <size = " << n
+            os << "        aie.dma_bd(%arg1 : " << arg1Memref << ", " << offB << ", "
+               << (K * portNBlock) << ", [<size = " << nbCnt << ", stride = " << (K * portNBlock)
+               << ">, <size = " << K_div_k << ", stride = " << (k * portNBlock)
+               << ">, <size = " << (k * colsPerPort) << ", stride = " << n << ">, <size = " << n
                << ", stride = 1>]) {burst_length = 0 : i32}\n";
             os << "        aie.end\n";
             os << "      } {repeat_count = " << (nbCnt - 1) << " : i32}\n";
             os << "      aiex.dma_start_task(%t" << id << ")\n";
             freeTasks.push_back(id);
-          } else {
+          } else if (plan.bPacked5D) {
             for (int64_t nb = nb0; nb < nb0 + nbCnt; ++nb) {
               int id = taskId++;
-              int64_t offB = h * halfTotalB + nb * K * half_n_block;
+              int64_t offB = h * halfTotalB + nb * K * portNBlock;
               os << "      %t" << id << " = aiex.dma_configure_task_for @inB_" << h << " {\n";
-              os << "        aie.dma_bd(%arg1 : memref<" << (K * N) << "x" << inTy << ">, " << offB << ", "
-                 << (k * half_n_block) << ", [<size = " << K_div_k << ", stride = " << (k * half_n_block)
-                 << ">, <size = 2, stride = " << (k * n) << ">, <size = " << k << ", stride = " << n
+              os << "        aie.dma_bd(%arg1 : " << arg1Memref << ", " << offB << ", "
+                 << (k * portNBlock) << ", [<size = " << K_div_k << ", stride = " << (k * portNBlock)
+                 << ">, <size = " << colsPerPort << ", stride = " << (k * n) << ">, <size = " << k << ", stride = " << n
                  << ">, <size = " << n << ", stride = 1>]) {burst_length = 0 : i32}\n";
               os << "        aie.end\n";
               os << "      } {repeat_count = " << (K_div_k - 1) << " : i32}\n";
+              os << "      aiex.dma_start_task(%t" << id << ")\n";
+              freeTasks.push_back(id);
+            }
+          } else {
+            // Row-major B 4D ShimDMA BD: sizes=[K_div_k, colsPerPort, k, n], strides=[k*N, n, N, 1]
+            for (int64_t nb = nb0; nb < nb0 + nbCnt; ++nb) {
+              int id = taskId++;
+              int64_t offB = nb * n_block + h * portNBlock;
+              os << "      %t" << id << " = aiex.dma_configure_task_for @inB_" << h << " {\n";
+              os << "        aie.dma_bd(%arg1 : " << arg1Memref << ", " << offB << ", "
+                 << (K * portNBlock) << ", [<size = " << K_div_k << ", stride = " << (k * N)
+                 << ">, <size = " << colsPerPort << ", stride = " << n << ">, <size = " << k
+                 << ", stride = " << N << ">, <size = " << n << ", stride = 1>]) {burst_length = 0 : i32}\n";
+              os << "        aie.end\n";
+              os << "      } {repeat_count = 0 : i32}\n";
               os << "      aiex.dma_start_task(%t" << id << ")\n";
               freeTasks.push_back(id);
             }

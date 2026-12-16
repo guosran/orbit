@@ -96,7 +96,7 @@
       "target": "aie_ml_l1",
       "resource": "noc_dma",
       "latency_ms": 0.004,
-      "bandwidth_bytes_per_ms": 80240000.0,
+      "bandwidth_bytes_per_ms": 25800000.0,
       "max_bytes": 134217728,
       "max_dims": 4,
       "max_stride_bytes": 134217728,

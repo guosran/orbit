@@ -346,12 +346,22 @@ int main(int argc, char **argv) {
   if (!emitVEK280Dir.empty())
     return fatal("--emit-vek280 requires --heterogeneous-domain-search");
   if (!emitAieNpu1Dir.empty()) {
+    StaticConfig targetCfg;
+    const StaticConfig *targetPtr = nullptr;
+    if (!targetConfig.empty()) {
+      auto targetJson = readJSON(targetConfig);
+      if (!targetJson)
+        return fatal(llvm::toString(targetJson.takeError()));
+      if (!parseMemoryArchitecture(*targetJson, targetCfg, error))
+        return fatal(error);
+      targetPtr = &targetCfg;
+    }
     std::vector<taskflow::TaskflowMatmulOp> ops;
     if (!taskflow::parseAmoebaTaskflowMatmuls(input, ops, error))
       return fatal(error);
     for (size_t i = 0; i < ops.size(); ++i) {
       taskflow::NPU1SchedulePlan plan;
-      if (!taskflow::searchOptimalNPU1Schedule(ops[i], plan, error))
+      if (!taskflow::searchOptimalNPU1Schedule(ops[i], plan, error, targetPtr))
         return fatal(error);
       std::string outSubDir =
           ops.size() == 1 ? emitAieNpu1Dir

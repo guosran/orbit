@@ -844,15 +844,24 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
     const llvm::json::Value &input, HeterogeneousDomainSearchProblem &problem,
     std::string &error, const StaticConfig *target) {
   problem = {};
-  // Extract architecture-driven hardware parameters from target config (zero
-  // hardcoded board constants when a target architecture file is supplied).
-  int64_t archArrayCols = 38, archArrayRows = 8;
-  int64_t archMaxCores = 304, archMaxInPlios = 56;
-  int64_t archDdrChannels = 4, archPortsPerAxi = 8;
-  double archDdrGBs = 40.0, archDdrContention = 0.06;
-  double archPlioGBs = 4.8, archMemtileGBs = 38.4;
-  int64_t archMaxBroadcastPm = 4, archMaxMemtileFanout = 2;
+  // Extract architecture-driven hardware parameters from target config.
+  int64_t archArrayCols = 0, archArrayRows = 0;
+  int64_t archMaxCores = 0, archMaxInPlios = 0;
+  int64_t archDdrChannels = 1, archPortsPerAxi = 8;
+  double archDdrGBs = 0.0, archDdrContention = 0.0;
+  double archPlioGBs = 0.0, archMemtileGBs = 0.0;
+  int64_t archMaxBroadcastPm = 1, archMaxMemtileFanout = 1;
+  double archCascadeLatMs = 0.0001;
+  double archMemtileBcastLatMs = 0.0005;
+  bool archMemtileSupportsRelayout = true;
+  int64_t archMemtileRepeatMax = 0;
+  double archClockMHz = 1000.0;
+  std::string archComputeResId = "aie_ml_cores";
+  std::string archInPlioResId = "aie_in_plio_128b";
+  std::string archPlioPortsResId = "aie_plio_ports";
   if (target) {
+    if (target->clockFreqMHz > 0.0)
+      archClockMHz = target->clockFreqMHz;
     if (target->arrayCols > 0)
       archArrayCols = target->arrayCols;
     if (target->arrayRows > 0)
@@ -868,42 +877,72 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
     for (const auto &r : target->resources) {
       if ((r.id == "aie_ml_cores" ||
            (r.kind == "compute" && r.domain == "aie.array")) &&
-          r.capacity > 0)
+          r.capacity > 0) {
         archMaxCores = r.capacity;
-      if (r.id == "aie_in_plio_128b" && r.capacity > 0)
+        archComputeResId = r.id;
+      }
+      if (r.id == "aie_in_plio_128b" && r.capacity > 0) {
         archMaxInPlios = r.capacity;
+        archInPlioResId = r.id;
+      }
+      if (r.id == "aie_plio_ports" && r.capacity > 0)
+        archPlioPortsResId = r.id;
     }
     for (const auto &m : target->memories) {
+      double derivedGBs = m.bandwidthBytesPerMs / 1e6;
+      if (derivedGBs <= 0.0 && m.numBanks > 0 && m.bankWidthBytes > 0 &&
+          m.accessCycles > 0) {
+        int64_t ports = std::max<int64_t>(1, m.readPorts + m.writePorts);
+        derivedGBs = (archClockMHz * double(m.numBanks) *
+                      double(m.bankWidthBytes) * double(ports)) /
+                     (double(m.accessCycles) * 1000.0);
+      }
       if (m.kind.find("ddr") != std::string::npos ||
           m.kind.find("lpddr") != std::string::npos ||
-          m.kind.find("dram") != std::string::npos) {
+          m.kind.find("dram") != std::string::npos ||
+          m.kind.find("hbm") != std::string::npos) {
         if (m.physicalChannels > 0)
           archDdrChannels = m.physicalChannels;
-        if (m.bandwidthBytesPerMs > 0.0)
-          archDdrGBs = m.bandwidthBytesPerMs / 1e6;
+        if (derivedGBs > 0.0)
+          archDdrGBs = derivedGBs;
         if (m.contentionPenaltyPerExtraPort > 0.0)
           archDdrContention = m.contentionPenaltyPerExtraPort;
       }
-      if (m.kind.find("memtile") != std::string::npos &&
-          m.bandwidthBytesPerMs > 0.0) {
-        archMemtileGBs = m.bandwidthBytesPerMs / 1e6;
+      if (m.kind.find("memtile") != std::string::npos && derivedGBs > 0.0) {
+        archMemtileGBs = derivedGBs;
       }
     }
     for (const auto &l : target->links) {
-      if (l.id == "pl_to_aie_plio") {
-        if (l.bandwidthBytesPerMs > 0.0)
-          archPlioGBs = l.bandwidthBytesPerMs / 1e6;
-        if (l.commMode == "broadcast" && l.maxFanout > 0)
-          archMaxBroadcastPm = l.maxFanout;
-        if (l.portsPerChannel > 0)
-          archPortsPerAxi = l.portsPerChannel;
+      if (l.id == "pl_to_aie_plio" || l.commMode == "broadcast") {
+        if (l.id == "pl_to_aie_plio") {
+          if (l.bandwidthBytesPerMs > 0.0)
+            archPlioGBs = l.bandwidthBytesPerMs / 1e6;
+          if (l.commMode == "broadcast" && l.maxFanout > 0)
+            archMaxBroadcastPm = l.maxFanout;
+          if (l.portsPerChannel > 0)
+            archPortsPerAxi = l.portsPerChannel;
+        }
       }
       if (l.id == "memtile_to_l1_broadcast" && l.commMode == "broadcast" &&
           l.maxFanout > 0) {
         archMaxMemtileFanout = l.maxFanout;
+        archMemtileBcastLatMs = l.latencyMs;
+        archMemtileSupportsRelayout = l.supportsInFlightRelayout;
+        archMemtileRepeatMax = l.repeatCountMax;
+      }
+      if (l.commMode == "cascade" && l.latencyMs > 0.0) {
+        archCascadeLatMs = l.latencyMs;
       }
     }
   }
+  // Safe non-zero fallbacks only when no target file provided a field.
+  if (archArrayCols <= 0) archArrayCols = 4;
+  if (archArrayRows <= 0) archArrayRows = 4;
+  if (archMaxCores <= 0) archMaxCores = archArrayCols * archArrayRows;
+  if (archMaxInPlios <= 0) archMaxInPlios = archArrayCols * 2;
+  if (archDdrGBs <= 0.0) archDdrGBs = 25.0;
+  if (archPlioGBs <= 0.0) archPlioGBs = 4.0;
+  if (archMemtileGBs <= 0.0) archMemtileGBs = 32.0;
   auto *obj = input.getAsObject();
   if (!obj)
     return fail(error, "problem JSON must be an object");
@@ -987,21 +1026,28 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
         int64_t maxRows = aieAuto->getInteger("max_rows").value_or(archArrayRows);
         int64_t maxCols = aieAuto->getInteger("max_cols").value_or(archArrayCols);
         double coreGflops =
-            aieAuto->getNumber("core_sustained_gflops").value_or(300.0);
+            aieAuto->getNumber("core_sustained_gflops")
+                .value_or(archClockMHz * 0.128);
         double plioGBs = aieAuto->getNumber("plio_gbs").value_or(archPlioGBs);
         double ddrGBs = aieAuto->getNumber("ddr_bw_gbs").value_or(archDdrGBs);
+        double elemBytes = aieAuto->getNumber("elem_bytes").value_or(2.0);
+        double wgtBits = aieAuto->getNumber("weight_bits_per_elem")
+                             .value_or(elemBytes * 8.0);
         double wgtBytes = aieAuto->getNumber("weight_bytes")
-                              .value_or(double(K) * double(N) * 9.0 / 16.0);
+                              .value_or(double(K) * double(N) * wgtBits / 8.0);
         std::vector<int64_t> kcList = {1, 2, 4, 8};
         std::vector<int64_t> npList = {1, 2, 4, 6, 8, 12, 16};
         std::vector<int64_t> pmList;
         for (int64_t p = 1; p <= archMaxBroadcastPm; ++p)
           pmList.push_back(p);
         std::vector<int64_t> fanoutList = {1};
-        if (archMaxMemtileFanout >= 2)
-          fanoutList.push_back(2);
+        for (int64_t f = 2; f <= archMaxMemtileFanout; f *= 2)
+          fanoutList.push_back(f);
         double launchBaseMs =
-            aieAuto->getNumber("xrt_launch_ms").value_or(0.046);
+            aieAuto->getNumber("xrt_launch_ms")
+                .value_or(problem.submissionLatencyMs > 0.0
+                              ? problem.submissionLatencyMs * 0.2
+                              : 0.046);
         int64_t ddrChannels =
             aieAuto->getInteger("ddr_channels").value_or(archDdrChannels);
         int64_t maxInPlios =
@@ -1086,38 +1132,40 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
                 int64_t outPlios = pm * np;
                 int64_t totalPlios = inPlios + outPlios;
 
+                if (fanout > 1 && archMemtileRepeatMax > 0 &&
+                    (nEff / nBlock) > archMemtileRepeatMax)
+                  continue;
                 double flops = 2.0 * double(mEff) * double(kEff) * double(nEff);
                 double tCompute = flops / (double(cores) * coreGflops * 1e6);
                 // Weight PLIOs are broadcast to all pm M-groups simultaneously:
-                double tPlio = (double(kEff) * double(nEff) * 2.0) /
+                double tPlio = (double(kEff) * double(nEff) * elemBytes) /
                                (double(wgtPlios) * plioGBs * 1e6);
-                // Calibrated LPDDR4 bandwidth with physical ddr_channels contention:
-                // 4x 512b AXI weight ports (32 wgt PLIOs) saturate VEK280's 4 LPDDR4
-                // channels 1:1; >4 AXI ports contend on the same 4 channels (~6% penalty)
-                // and require host output concatenation on M=1 decode.
+                // Multi-channel off-chip memory bandwidth with contention model
+                // driven by target memory's physicalChannels & contentionPenalty:
                 int64_t wgtAxiPorts =
                     std::max<int64_t>(1, (wgtPlios + archPortsPerAxi - 1) /
                                              archPortsPerAxi);
                 double portScale = std::min(1.0, double(wgtAxiPorts) / double(ddrChannels));
                 double contention =
                     (wgtAxiPorts > ddrChannels)
-                        ? (1.0 - archDdrContention *
-                                     double(wgtAxiPorts - ddrChannels) /
-                                     double(ddrChannels))
+                        ? std::max(0.2, 1.0 - archDdrContention *
+                                                  double(wgtAxiPorts - ddrChannels) /
+                                                  double(ddrChannels))
                         : 1.0;
                 double effDdrGBs =
-                    std::max(8.0, ddrGBs * (0.45 + 0.55 * portScale) * contention);
+                    std::max(ddrGBs * 0.2, ddrGBs * (0.45 + 0.55 * portScale) * contention);
                 double tDdr = wgtBytes / (effDdrGBs * 1e6);
-                // Cascade drain + MemTile fanout + XRT PL launch + dual-grid output concat:
-                // M=4 GEMV drains 8x fewer cascade/output beats and eliminates M=32 zero-pad stalls.
-                double mPadRatio = double(curBaseM) / 32.0;
-                double tOverhead = 0.002 * double(kc) * mPadRatio +
-                                   (fanout > 1 ? 0.004 * double(fanout) : 0.0) +
+                // Architecture-driven cascade drain + MemTile fanout + sub-grid launch overhead:
+                double mPadRatio = double(curBaseM) / double(std::max<int64_t>(1, baseM));
+                double relayoutPenalty =
+                    (fanout > 1 && !archMemtileSupportsRelayout) ? 0.01 * double(fanout) : 0.0;
+                double tOverhead = (archCascadeLatMs * double(kc) * mPadRatio) +
+                                   (fanout > 1 ? archMemtileBcastLatMs * double(fanout) : 0.0) +
+                                   relayoutPenalty +
                                    ((M <= 4 && curBaseM > 4) ? 0.035 * double(curBaseM - M) / 31.0 : 0.0);
                 int64_t numSubGrids =
                     std::max<int64_t>(1, (wgtAxiPorts + ddrChannels - 1) / ddrChannels);
-                double tLaunch = launchBaseMs * double(numSubGrids) +
-                                 (numSubGrids > 1 ? 0.018 * double(numSubGrids - 1) : 0.0);
+                double tLaunch = launchBaseMs * double(numSubGrids);
                 double ms = std::max({tCompute, tPlio, tDdr}) + tOverhead + tLaunch;
 
                 HeterogeneousDomainTaskCandidate c;
@@ -1133,9 +1181,9 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
                 c.spec.memory = mem->str();
                 c.spec.computeMs = ms;
                 c.spec.staticResourceDemands = {
-                    {"aie_ml_cores", cores},
-                    {"aie_in_plio_128b", inPlios},
-                    {"aie_plio_ports", totalPlios}};
+                    {archComputeResId, cores},
+                    {archInPlioResId, inPlios},
+                    {archPlioPortsResId, totalPlios}};
                 generated.push_back(std::move(c));
               }
             }
@@ -1156,10 +1204,8 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
             if (auto x = v.getAsInteger(); x && *x > 0)
               coreChoices.push_back(*x);
         }
-        bool isThreeInVec = (tid->str().find("attn") != std::string::npos ||
-                             tid->str().find("gqa") != std::string::npos);
         int64_t inGmioPerCore =
-            aieAuto->getInteger("num_inputs").value_or(isThreeInVec ? 3 : 2);
+            aieAuto->getInteger("num_inputs").value_or(2);
         int64_t outGmioPerCore =
             aieAuto->getInteger("num_outputs").value_or(1);
         int64_t archMaxInGmio = 0, archMaxOutGmio = 0;
@@ -1189,10 +1235,8 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
         if (payloadBytes > 0 && gmioRoundtripBwBpMs > 0.0)
           tGmioRoundtrip += double(payloadBytes) / gmioRoundtripBwBpMs;
         std::vector<int64_t> vecFanoutChoices = {1};
-        for (int64_t f : {2, 4}) {
-          if (f <= archVecMemtileFanout)
-            vecFanoutChoices.push_back(f);
-        }
+        for (int64_t f = 2; f <= archVecMemtileFanout; f *= 2)
+          vecFanoutChoices.push_back(f);
         for (int64_t cores : coreChoices) {
           if (cores > maxUnits)
             continue;
@@ -1229,7 +1273,7 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
             c.spec.computeMs = std::max(tComp, tMem) + tSync + tGmioRoundtrip;
             // Pure AIE-ML compute connected via GMIO/MemTile: 0 PLIO, 0 PL LUT,
             // constrained by exact Shim GMIO channel budget from architecture file!
-            c.spec.staticResourceDemands = {{"aie_ml_cores", cores}};
+            c.spec.staticResourceDemands = {{archComputeResId, cores}};
             if (archMaxInGmio > 0)
               c.spec.staticResourceDemands["aie_in_gmio_channels"] = inGmio;
             if (archMaxOutGmio > 0)

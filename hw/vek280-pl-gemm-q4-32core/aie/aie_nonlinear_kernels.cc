@@ -48,11 +48,11 @@ void aie_bf16_rmsnorm_v1(
   const bfloat16 *__restrict pg = inGamma.data();
   bfloat16 *__restrict py = outY.data();
 
-  // Pass 1: Accumulate sum(x^2) in FP32 across 2048 elements (128 x 16-lane vectors)
+  // Pass 1: Accumulate sum(x^2) in FP32 across ORBIT_RMSNORM_LEN elements
   aie::accum<accfloat, 16> acc_sq = aie::zeros<accfloat, 16>();
   for (int i = 0; i < ORBIT_RMSNORM_LEN; i += 16)
     chess_prepare_for_pipelining
-    chess_loop_range(128, 128) {
+    chess_loop_range(ORBIT_RMSNORM_LEN / 16, ORBIT_RMSNORM_LEN / 16) {
       auto vx = aie::load_v<16>(px + i);
       acc_sq = aie::mac(acc_sq, vx, vx);
     }
@@ -66,7 +66,7 @@ void aie_bf16_rmsnorm_v1(
   const auto v_rrms = aie::broadcast<float, 16>(rrms);
   for (int i = 0; i < ORBIT_RMSNORM_LEN; i += 16)
     chess_prepare_for_pipelining
-    chess_loop_range(128, 128) {
+    chess_loop_range(ORBIT_RMSNORM_LEN / 16, ORBIT_RMSNORM_LEN / 16) {
       auto vx = bf16_to_f32(aie::load_v<16>(px + i));
       auto vg = bf16_to_f32(aie::load_v<16>(pg + i));
       auto scaled = aie::mul(vx, v_rrms).to_vector<float>();
@@ -86,7 +86,7 @@ void aie_bf16_swiglu_v1(
   const auto v_one = aie::broadcast<float, 16>(1.0f);
   for (int i = 0; i < ORBIT_SWIGLU_TILE; i += 16)
     chess_prepare_for_pipelining
-    chess_loop_range(16, 16) {
+    chess_loop_range(ORBIT_SWIGLU_TILE / 16, ORBIT_SWIGLU_TILE / 16) {
       auto g = bf16_to_f32(aie::load_v<16>(pgate + i));
       auto u = bf16_to_f32(aie::load_v<16>(pup + i));
       auto neg_g = aie::neg(g);
@@ -112,7 +112,7 @@ void aie_bf16_rope_v1(
   //   y[d + 64]   = x[d + 64] * cos[d] + x[d] * sin[d]
   for (int i = 0; i < HALF; i += 16)
     chess_prepare_for_pipelining
-    chess_loop_range(4, 4) {
+    chess_loop_range(HALF / 16, HALF / 16) {
       auto x0 = bf16_to_f32(aie::load_v<16>(px + i));
       auto x1 = bf16_to_f32(aie::load_v<16>(px + HALF + i));
       auto vc = bf16_to_f32(aie::load_v<16>(pcs + i));
@@ -138,21 +138,21 @@ void aie_bf16_gqa_attn_v1(
   const bfloat16 *__restrict pv = inV.data();
   bfloat16 *__restrict po = outO.data();
 
-  constexpr float kScale = 0.0883883476f; // 1 / sqrt(128)
+  const float kScale = aie::invsqrt(float(ORBIT_ATTN_HEAD_DIM));
   alignas(32) static float scores[ORBIT_ATTN_SEQ_TILE];
   alignas(32) static float probs[ORBIT_ATTN_SEQ_TILE];
 
   for (int i = 0; i < ORBIT_ATTN_SEQ_TILE; ++i) {
     const bfloat16 *__restrict q_row = pq + i * ORBIT_ATTN_HEAD_DIM;
 
-    // 1. Causal Q * K^T / sqrt(128) for j = 0..i
+    // 1. Causal Q * K^T / sqrt(D) for j = 0..i
     float max_s = -1e9f;
     for (int j = 0; j <= i; ++j) {
       const bfloat16 *__restrict k_row = pk + j * ORBIT_ATTN_HEAD_DIM;
       aie::accum<accfloat, 16> acc = aie::zeros<accfloat, 16>();
       for (int d = 0; d < ORBIT_ATTN_HEAD_DIM; d += 16)
         chess_prepare_for_pipelining
-        chess_loop_range(8, 8) {
+        chess_loop_range(ORBIT_ATTN_HEAD_DIM / 16, ORBIT_ATTN_HEAD_DIM / 16) {
           auto vq = aie::load_v<16>(q_row + d);
           auto vk = aie::load_v<16>(k_row + d);
           acc = aie::mac(acc, vq, vk);
@@ -165,12 +165,12 @@ void aie_bf16_gqa_attn_v1(
     for (int j = i + 1; j < ORBIT_ATTN_SEQ_TILE; ++j)
       scores[j] = -1e9f;
 
-    // 2. Vectorized Softmax over 32 scores (2 x 16 lanes)
+    // 2. Vectorized Softmax over ORBIT_ATTN_SEQ_TILE scores (16 lanes/step)
     const auto v_max = aie::broadcast<float, 16>(max_s);
-    auto e0 = fast_exp16_f32(aie::sub(aie::load_v<16>(scores + 0), v_max));
-    auto e1 = fast_exp16_f32(aie::sub(aie::load_v<16>(scores + 16), v_max));
-    aie::store_v(probs + 0, e0);
-    aie::store_v(probs + 16, e1);
+    for (int j = 0; j < ORBIT_ATTN_SEQ_TILE; j += 16) {
+      auto ej = fast_exp16_f32(aie::sub(aie::load_v<16>(scores + j), v_max));
+      aie::store_v(probs + j, ej);
+    }
     for (int j = i + 1; j < ORBIT_ATTN_SEQ_TILE; ++j)
       probs[j] = 0.0f;
 

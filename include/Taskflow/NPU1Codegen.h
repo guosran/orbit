@@ -5,6 +5,10 @@
 #include <string>
 #include <vector>
 
+namespace orbit::taskflow {
+struct StaticConfig;
+}
+
 namespace taskflow {
 
 struct TaskflowMatmulOp {
@@ -17,6 +21,7 @@ struct TaskflowMatmulOp {
 };
 
 struct NPU1SchedulePlan {
+  std::string deviceName = "npu1";
   int64_t m = 64;
   int64_t k = 64;
   int64_t n = 64;
@@ -32,21 +37,22 @@ struct NPU1SchedulePlan {
   double estimatedMs = 0.0;
 };
 
-/// Parse standard Taskflow MLIR (from `mlir-amoeba-opt --convert-linalg-to-taskflow`)
-/// and extract matmul tasks.
+/// Parse standard Taskflow/Linalg MLIR using MLIR's parser and extract matmul tasks.
 bool parseAmoebaTaskflowMatmuls(const std::string &mlirPath,
                                 std::vector<TaskflowMatmulOp> &ops,
                                 std::string &error);
 
-/// Hardware-constrained ORBIT search for AMD RyzenAI-npu1 (4x4 AIE2):
-/// jointly selects L1 tile (m,k,n), 5D weight layout, 2+2 ShimDMA port balance,
-/// and barrier-free continuous DMA streaming under AIE2 64 KiB SRAM & 4D BD bounds.
-bool searchOptimalNPU1Schedule(const TaskflowMatmulOp &op,
-                               NPU1SchedulePlan &bestPlan,
-                               std::string &error);
+/// Hardware-constrained ORBIT search for spatial AIE2/XDNA arrays:
+/// reads array dimensions, L1 SRAM capacity, DMA stride ceilings, and memory
+/// bandwidth from `target` when provided (falling back to npu1 defaults only
+/// when `target == nullptr`).
+bool searchOptimalNPU1Schedule(
+    const TaskflowMatmulOp &op, NPU1SchedulePlan &bestPlan, std::string &error,
+    const orbit::taskflow::StaticConfig *target = nullptr);
 
-/// Pure-C++ emitter producing standalone `aie.device(npu1)` MLIR (`aie.mlir`)
-/// and `orbit_npu1_plan.json` directly compilable by `aiecc.py` with zero Python IRON glue.
+/// Pure-C++ emitter producing standalone `aie.device(...)` MLIR (`aie.mlir`)
+/// and `orbit_npu1_plan.json`, faithfully honoring `plan.bPacked5D`,
+/// `plan.dualPortShim`, `plan.nRows`, `plan.nCols`, and `plan.deviceName`.
 bool emitNPU1AieMlir(const TaskflowMatmulOp &op,
                      const NPU1SchedulePlan &plan,
                      const std::string &kernelObjPath,

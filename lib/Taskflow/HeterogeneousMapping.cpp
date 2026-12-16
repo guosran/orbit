@@ -702,6 +702,13 @@ bool orbit::taskflow::bindHeterogeneousRegionNativePlan(
                .second)
         return fail(error,
                     "parent resident region has duplicate storage allocations");
+  int64_t localCapacityBytes = 24576;
+  for (const auto &mem : child.memories) {
+    if (mem.id == native.memoryBinding.localMemory && mem.capacityBytes > 0) {
+      localCapacityBytes = mem.capacityBytes;
+      break;
+    }
+  }
   int64_t residentBytes = 0;
   for (const auto &allocation : child.allocations)
     if (allocation.memory == native.memoryBinding.localMemory) {
@@ -709,7 +716,8 @@ bool orbit::taskflow::bindHeterogeneousRegionNativePlan(
           !childAllocations
                .emplace(childToParent.at(allocation.storage), allocation.bytes)
                .second ||
-          allocation.bytes <= 0 || residentBytes > 24576 - allocation.bytes)
+          allocation.bytes <= 0 ||
+          residentBytes > localCapacityBytes - allocation.bytes)
         return fail(error, "child resident allocation union exceeds payload "
                            "capacity or is not unique");
       residentBytes += allocation.bytes;
@@ -913,9 +921,16 @@ bool orbit::taskflow::evaluateHeterogeneousDomainMapping(
     return false;
 
   // 4. Partition tasks into execution slices & count host submissions.
-  // When chainStreamingRegions is true, consecutive non-host tasks connected by
-  // a streaming edge (e.g. PL -> AIE PLIO) stay in the same accelerator region,
-  // avoiding an intermediate host XRT submit/wait boundary.
+  // When chainStreamingRegions is true, non-host tasks connected by any
+  // streaming edge (including non-adjacent topological edges) stay in the same
+  // accelerator region, avoiding intermediate host submit/wait boundaries.
+  auto hasStreamingFromRange = [&](size_t rangeBegin, size_t rangeEnd,
+                                   size_t cons) {
+    for (size_t p = rangeBegin; p < rangeEnd; ++p)
+      if (streamingPairs.count({p, cons}) > 0)
+        return true;
+    return false;
+  };
   for (size_t begin = 0; begin < n;) {
     size_t end = begin + 1;
     while (end < n && !cuts.count(end)) {
@@ -924,8 +939,8 @@ bool orbit::taskflow::evaluateHeterogeneousDomainMapping(
       const bool chainedStream =
           choice.chainStreamingRegions &&
           choice.tasks[end].domain != choice.hostDomain &&
-          choice.tasks[end - 1].domain != choice.hostDomain &&
-          streamingPairs.count({end - 1, end}) > 0;
+          choice.tasks[begin].domain != choice.hostDomain &&
+          hasStreamingFromRange(begin, end, end);
       if (!sameDomain && !chainedStream)
         break;
       ++end;
@@ -949,32 +964,43 @@ bool orbit::taskflow::evaluateHeterogeneousDomainMapping(
   result.submissionMs =
       static_cast<double>(result.submissionCount) * choice.submissionLatencyMs;
 
-  // 5. Compute topological DAG makespan with streaming producer-consumer
-  // overlap, temporal compute resource serialization, and per-region submission
-  // overhead.
+  // 5. Compute topological DAG makespan with true multi-capacity temporal
+  // resource slots, data-dependency-driven scheduling (no artificial cross-slice
+  // barrier between independent branches), and streaming producer-consumer overlap.
   result.taskStartMs.assign(n, 0.0);
   result.taskEndMs.assign(n, 0.0);
   std::vector<double> sliceStartMs(result.slices.size(), 0.0);
   std::vector<double> sliceEndMs(result.slices.size(), 0.0);
-  std::map<std::string, double> resourceFreeMs;
+  std::map<std::string, std::vector<double>> resourceSlotFreeMs;
+  for (const auto &r : target.resources) {
+    if (r.capacity > 0)
+      resourceSlotFreeMs[r.id].assign(
+          static_cast<size_t>(std::min<int64_t>(r.capacity, 4096)), 0.0);
+  }
   for (size_t i = 0; i < n; ++i) {
     double start = 0.0;
     double minFinish = 0.0;
     const size_t mySlice = taskSlice[i];
-    if (mySlice > 0)
-      start = std::max(start, sliceEndMs[mySlice - 1]);
-    // Enforce temporal serialization on shared compute resources (e.g., two
-    // GEMMs sharing the same 32-core AIE-ML array cannot execute concurrently).
-    if (auto it = resourceFreeMs.find(choice.tasks[i].resource);
-        it != resourceFreeMs.end())
-      start = std::max(start, it->second);
-    // Charge region launch overhead at the first task of a non-host slice.
-    if (i == result.slices[mySlice].beginTask &&
-        result.slices[mySlice].device != choice.hostDomain)
-      start += choice.submissionLatencyMs;
+    // Respect true resource capacity: a task consuming `units` slots on a
+    // resource of capacity C waits only for the `units`-th earliest free slot.
+    const std::string &resId = choice.tasks[i].resource;
+    int64_t resDemand = 1;
+    if (auto itD = choice.tasks[i].staticResourceDemands.find(resId);
+        itD != choice.tasks[i].staticResourceDemands.end() && itD->second > 0)
+      resDemand = itD->second;
+    auto &slots = resourceSlotFreeMs[resId];
+    if (slots.empty())
+      slots.push_back(0.0);
+    size_t units = static_cast<size_t>(
+        std::min<int64_t>(resDemand, static_cast<int64_t>(slots.size())));
+    std::sort(slots.begin(), slots.end());
+    start = std::max(start, slots[units - 1]);
+
+    bool hasIncomingEdge = false;
     for (const auto &re : resolvedEdges) {
       if (re.cons != i)
         continue;
+      hasIncomingEdge = true;
       if (re.streaming) {
         // Streaming pipeline: consumer starts after pipeline fill latency and
         // completes no earlier than producer completion + drain latency or
@@ -990,9 +1016,21 @@ bool orbit::taskflow::evaluateHeterogeneousDomainMapping(
             std::max(start, result.taskEndMs[re.prod] + re.totalTransferMs);
       }
     }
+    // Charge region launch overhead at the first task of a non-host slice.
+    if (i == result.slices[mySlice].beginTask &&
+        result.slices[mySlice].device != choice.hostDomain) {
+      // If this non-host slice has no incoming edge from an earlier slice, it
+      // still cannot launch before the host submits it; if it has edges, launch
+      // latency is added on top of its ready time.
+      if (!hasIncomingEdge && mySlice > 0 &&
+          result.slices[mySlice - 1].device == choice.hostDomain)
+        start = std::max(start, sliceStartMs[mySlice - 1]);
+      start += choice.submissionLatencyMs;
+    }
     result.taskStartMs[i] = start;
     result.taskEndMs[i] = std::max(start + choice.tasks[i].computeMs, minFinish);
-    resourceFreeMs[choice.tasks[i].resource] = result.taskEndMs[i];
+    for (size_t u = 0; u < units; ++u)
+      slots[u] = result.taskEndMs[i];
     if (i == result.slices[mySlice].beginTask)
       sliceStartMs[mySlice] = start;
     sliceEndMs[mySlice] = std::max(sliceEndMs[mySlice], result.taskEndMs[i]);

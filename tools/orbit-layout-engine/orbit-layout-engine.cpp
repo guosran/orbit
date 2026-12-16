@@ -33,8 +33,13 @@ TargetLayoutSpec parseTarget(const std::string &name) {
     return TargetLayoutSpec::npu1();
   if (name == "npu2" || name == "strix")
     return TargetLayoutSpec::npu2();
+  TargetLayoutSpec fromJson;
+  std::string err;
+  if (TargetLayoutSpec::fromJsonFile(name, fromJson, err))
+    return fromJson;
   std::cerr << "Unknown target '" << name
-            << "'; expected vek280, npu1, or npu2\n";
+            << "'; expected a target JSON path or vek280/npu1/npu2 (" << err
+            << ")\n";
   std::exit(2);
 }
 

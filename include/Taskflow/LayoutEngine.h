@@ -83,6 +83,10 @@ struct TargetLayoutSpec {
   static TargetLayoutSpec npu1();
   // AMD Ryzen AI Strix (NPU2): 8 cols x 6 rows (1 Shim + 1 MemTile + 4 Core).
   static TargetLayoutSpec npu2();
+  // Architecture-driven loader: construct TargetLayoutSpec from any ORBIT
+  // target architecture JSON file (array_cols, array_rows, memories, links).
+  static bool fromJsonFile(const std::string &path, TargetLayoutSpec &out,
+                           std::string &error);
 };
 
 // Result of lossless affine folding + hardware BD register legality checking

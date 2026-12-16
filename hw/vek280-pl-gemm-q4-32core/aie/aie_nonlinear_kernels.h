@@ -8,10 +8,19 @@
 //     idle AIE-ML cores (256+ free on xcve2802) execute RMSNorm / SwiGLU / RoPE / GQA Attention
 //     over zero-PLIO GMIO + MemTile channels.
 
-static constexpr int ORBIT_RMSNORM_LEN = 2048;   // Qwen2.5-3B hidden_size
-static constexpr int ORBIT_SWIGLU_TILE = 256;    // 11008 = 43 x 256 (zero pad)
-static constexpr int ORBIT_ATTN_HEAD_DIM = 128;  // Qwen2.5-3B head_dim
-static constexpr int ORBIT_ATTN_SEQ_TILE = 32;   // Prefill causal attention tile (32x128 = 8KB)
+// Compile-time parameterizable tile extents (override via -DORBIT_* for any model).
+#ifndef ORBIT_RMSNORM_LEN
+#define ORBIT_RMSNORM_LEN 2048
+#endif
+#ifndef ORBIT_SWIGLU_TILE
+#define ORBIT_SWIGLU_TILE 256
+#endif
+#ifndef ORBIT_ATTN_HEAD_DIM
+#define ORBIT_ATTN_HEAD_DIM 128
+#endif
+#ifndef ORBIT_ATTN_SEQ_TILE
+#define ORBIT_ATTN_SEQ_TILE 32
+#endif
 static constexpr int ORBIT_ATTN_TILE_ELEMS = ORBIT_ATTN_SEQ_TILE * ORBIT_ATTN_HEAD_DIM;
 
 // 1. Native AIE-ML BF16 RMSNorm: y = x * rsqrt(mean(x^2) + eps) * gamma
