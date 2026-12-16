@@ -1,0 +1,55 @@
+{
+  "schema": "orbit.vek280-pl-layout-descriptor.v1",
+  "workload": "qwen2.5-3b-down_proj-zero-copy-pl",
+  "target": "vek280_xcve2802_pl_plus_aieml",
+  "mode": "MODE_DIRECT_SG (0)",
+  "assigned_shim_pl_columns": [
+    0,
+    1,
+    4,
+    5,
+    8,
+    9,
+    10,
+    11
+  ],
+  "preserved_free_shim_noc_columns": [
+    2,
+    3,
+    6,
+    7,
+    14,
+    15,
+    22,
+    23,
+    30,
+    31,
+    34,
+    35
+  ],
+  "bypasses_aie2_shim_noc_20bit_stride_limit": true,
+  "extra_dram_bytes_required": 0,
+  "cpu_packing_ms": 0.0,
+  "axi4_lite_registers": {
+    "0x04_BASE_ADDR_LO": "0x0",
+    "0x08_BASE_ADDR_HI": "0x1",
+    "0x0C_BURST_CFG": "0x3080020",
+    "0x10_DIM0_SIZE_n_tile": 32,
+    "0x14_DIM1_SIZE_kg": 43,
+    "0x18_DIM2_SIZE_ng": 8,
+    "0x1C_DIM3_SIZE_cols": 8,
+    "0x20_DIM0_STRIDE_BYTES": 22016,
+    "0x28_DIM1_STRIDE_BYTES": 512,
+    "0x30_DIM2_STRIDE_BYTES": 5636096,
+    "0x38_DIM3_STRIDE_BYTES": 704512,
+    "0x00_CTRL_START": "0x00000001"
+  },
+  "hardware_envelope": {
+    "layer_weight_bytes": 45088768,
+    "qwen_36_layers_saved_dram_bytes": 1623195648,
+    "axi4_burst_bytes": 512,
+    "plio_clock_mhz": 312.5,
+    "aggregate_plio_bandwidth_GBs": 40.0,
+    "ideal_stream_time_per_layer_ms": 1.127
+  }
+}
