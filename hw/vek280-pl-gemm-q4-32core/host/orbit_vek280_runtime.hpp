@@ -999,6 +999,8 @@ struct Vek280EngineFlex48 {
                          const void *wgt_bo2, const void *wgt_bo3,
                          uint32_t num_cmds, uint32_t total_tiles_all_cmds) {
     if (!use_batch_pl || num_cmds == 0) return;
+    if (num_cmds > kMaxCmds)
+      throw std::runtime_error("run_gemm_batch_v4: num_cmds exceeds kMaxCmds (256)");
     sync_to_dev(bo_cmd_act, num_cmds * sizeof(ActCmdDesc));
     sync_to_dev(bo_cmd_wgt, num_cmds * sizeof(WgtCmdDesc));
     sync_to_dev(bo_cmd_out, num_cmds * sizeof(OutCmdDesc));
@@ -1047,6 +1049,8 @@ struct Vek280EngineFlex48 {
     uint32_t m_tiles    = (valid_m + tile_m - 1) / tile_m;
     uint32_t k_steps    = K / 256;
     uint32_t k_beats    = K / 8;
+    if (k_beats > 2048u)
+      throw std::runtime_error("run_gemm_dual: K exceeds PL URAM cache ceiling (16384)");
     uint32_t n512_0     = w.N0 / 32;
 
     sync_to_dev(bo_a, size_t(valid_m) * K * 2);

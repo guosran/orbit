@@ -162,9 +162,11 @@ extern "C" void orbit_pl_layout_engine_hls(
     }
   } else {
     // Mode 1 (BF16 Tile Transpose) & Mode 2 (F2 XOR Bank Swizzle)
-    const uint32_t rows = tile_rows ? tile_rows : 8;
-    const uint32_t cols_b = tile_cols_beats ? tile_cols_beats : 1;
-    const uint32_t row_groups = rows >> 3;
+    const uint32_t raw_rows = tile_rows ? tile_rows : 8u;
+    const uint32_t raw_cols = tile_cols_beats ? tile_cols_beats : 1u;
+    const uint32_t rows = (raw_rows <= MAX_TILE_ROWS) ? raw_rows : MAX_TILE_ROWS;
+    const uint32_t cols_b = (raw_cols <= MAX_TILE_COLS_BEATS) ? raw_cols : MAX_TILE_COLS_BEATS;
+    const uint32_t row_groups = (rows + 7u) >> 3;
     for (uint32_t i3 = 0; i3 < s3; ++i3) {
       for (uint32_t i2 = 0; i2 < s2; ++i2) {
         uint32_t lane = 0;
@@ -210,7 +212,7 @@ extern "C" void orbit_pl_layout_engine_hls(
             for (uint32_t c = 0; c < cols_b; ++c) {
 #pragma HLS PIPELINE II=1
               uint32_t sc = c ^ xor_val;
-              beat_t out_w = tile_buf[r & 7][r >> 3][sc];
+              beat_t out_w = (sc < cols_b) ? tile_buf[r & 7][r >> 3][sc] : beat_t(0);
               bool last = last_tile && (r + 1 == rows) && (c + 1 == cols_b);
               emit_to_lane(lane, out_w, last, m_axis_plio_0, m_axis_plio_1,
                            m_axis_plio_2, m_axis_plio_3, m_axis_plio_4,

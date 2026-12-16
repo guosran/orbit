@@ -22,6 +22,14 @@
 #define ORBIT_ATTN_SEQ_TILE 32
 #endif
 static constexpr int ORBIT_ATTN_TILE_ELEMS = ORBIT_ATTN_SEQ_TILE * ORBIT_ATTN_HEAD_DIM;
+static_assert(ORBIT_RMSNORM_LEN > 0 && (ORBIT_RMSNORM_LEN % 16) == 0,
+              "ORBIT_RMSNORM_LEN must be a positive multiple of 16");
+static_assert(ORBIT_SWIGLU_TILE > 0 && (ORBIT_SWIGLU_TILE % 16) == 0,
+              "ORBIT_SWIGLU_TILE must be a positive multiple of 16");
+static_assert(ORBIT_ATTN_HEAD_DIM > 0 && (ORBIT_ATTN_HEAD_DIM % 32) == 0,
+              "ORBIT_ATTN_HEAD_DIM must be a positive multiple of 32");
+static_assert(ORBIT_ATTN_SEQ_TILE > 0 && (ORBIT_ATTN_SEQ_TILE % 16) == 0,
+              "ORBIT_ATTN_SEQ_TILE must be a positive multiple of 16");
 
 // 1. Native AIE-ML BF16 RMSNorm: y = x * rsqrt(mean(x^2) + eps) * gamma
 void aie_bf16_rmsnorm_v1(
