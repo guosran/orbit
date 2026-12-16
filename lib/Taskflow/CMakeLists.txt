@@ -1,5 +1,5 @@
 add_mlir_library(MLIRTaskflowStructured StructuredProgram.cpp Search.cpp TaskTiling.cpp TaskPlacement.cpp TaskflowFission.cpp TaskflowTiling.cpp TaskflowReplica.cpp TaskflowFusion.cpp SourceActions.cpp TaskflowSourceNormalization.cpp SourceSearch.cpp SourceDataSearch.cpp SourceSearchDriver.cpp SourceMappingActions.cpp ProgramAllSearch.cpp ProgramAllHeterogeneousCost.cpp ProgramMatrixImplementation.cpp ProgramBeamSearch.cpp ProgramRegionSearch.cpp ProgramGraphSearch.cpp
-  ProgramDataRetention.cpp ProgramDataLayoutSearch.cpp MemoryArchitecture.cpp ProgramTargetBinding.cpp ProgramOperatorSource.cpp ProgramOperatorMapping.cpp ProgramGraph.cpp ProgramResourceSchedule.cpp ProgramJointDomain.cpp ProgramJointSolver.cpp ProgramJointMILPSolver.cpp ProgramJointPlan.cpp AmoebaMapping.cpp HeterogeneousMapping.cpp HeterogeneousImplementation.cpp HeterogeneousSearch.cpp ProgramHeterogeneousSearch.cpp MechanismCost.cpp ProgramTiming.cpp ProgramInvocationCost.cpp ProgramRegionCompositeCost.cpp ProgramInvocationEvaluation.cpp ProgramMechanismCost.cpp GenericMechanismTiming.cpp GenericProgramTiming.cpp GenericNativeCompositeTiming.cpp
+  ProgramDataRetention.cpp ProgramDataLayoutSearch.cpp MemoryArchitecture.cpp ProgramTargetBinding.cpp ProgramOperatorSource.cpp ProgramOperatorMapping.cpp ProgramGraph.cpp ProgramResourceSchedule.cpp ProgramJointDomain.cpp ProgramJointSolver.cpp ProgramJointMILPSolver.cpp ProgramJointPlan.cpp AmoebaMapping.cpp HeterogeneousMapping.cpp HeterogeneousImplementation.cpp HeterogeneousSearch.cpp ProgramHeterogeneousSearch.cpp VEK280Codegen.cpp NPU1Codegen.cpp MechanismCost.cpp ProgramTiming.cpp ProgramInvocationCost.cpp ProgramRegionCompositeCost.cpp ProgramInvocationEvaluation.cpp ProgramMechanismCost.cpp GenericMechanismTiming.cpp GenericProgramTiming.cpp GenericNativeCompositeTiming.cpp
   ProgramStateSequence.cpp ProgramPhysicalMapping.cpp ProgramNativeProjection.cpp ProgramReplicaPlacement.cpp ProgramEventTransform.cpp TaskflowSpecialization.cpp TaskflowDeferredPlan.cpp TaskflowInvocation.cpp
   GenericAnalysis.cpp GenericReuse.cpp GenericConstraintSearch.cpp GenericMapping.cpp GenericCommunication.cpp ProgramDataOrganization.cpp ProgramPartition.cpp NativeTransforms.cpp PARTIAL_SOURCES_INTENDED
   LINK_LIBS PUBLIC MLIRTaskflow LLVMSupport MLIRAffineDialect MLIRArithDialect
@@ -26,7 +26,9 @@ endif()
 
 # Typed dense layouts and bounded local data-choice search do not require MLIR
 # or a commercial/optional solver. Backend registration remains independent.
+find_package(Threads REQUIRED)
 add_library(ORBITPhysicalData STATIC LinearLayout.cpp PhysicalLayout.cpp DataLayoutSearch.cpp AccessPatternLayout.cpp LayoutEngine.cpp LayoutEngineCAPI.cpp)
 target_include_directories(ORBITPhysicalData PUBLIC ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(ORBITPhysicalData PUBLIC Threads::Threads)
 set_source_files_properties(PhysicalLayout.cpp LayoutEngine.cpp LayoutEngineCAPI.cpp PROPERTIES COMPILE_OPTIONS "-fexceptions")
 target_link_libraries(MLIRTaskflowStructured PUBLIC ORBITPhysicalData)
