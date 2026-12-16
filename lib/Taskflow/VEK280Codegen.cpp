@@ -236,7 +236,7 @@ bool orbit::taskflow::emitVEK280Project(
     if (info.domain == "aie.array") {
       info.stackVert = (info.pmGroups * info.kStages <= archRows);
       int wCols = std::max(1, info.stackVert ? info.nLanes : (info.pmGroups * info.nLanes));
-      int hRows = std::max(1, std::min(archRows, info.stackVert ? (info.pmGroups * info.kStages) : info.kStages));
+      int hRows = std::max(1, info.stackVert ? (info.pmGroups * info.kStages) : info.kStages);
       bool placed = placeRect(wCols, hRows, info.colStart, info.rowStart);
       if (!placed && !info.isGemm) {
         // Independent GMIO vector/attention cores do not require a single

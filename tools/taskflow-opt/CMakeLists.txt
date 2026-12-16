@@ -555,3 +555,10 @@ add_custom_target(check-taskflow-expression-search
     $<TARGET_FILE:taskflow-opt> $<TARGET_FILE:data-reuse-search-test>
   DEPENDS taskflow-linear-layout-test taskflow-source-matrix-axes-test
     source-search-compound-test taskflow-data-organization-test data-reuse-search-test taskflow-opt)
+
+add_custom_target(check-taskflow-heterogeneous-mapping
+  COMMAND $<TARGET_FILE:taskflow-heterogeneous-tree-pl-aie-test>
+  DEPENDS taskflow-heterogeneous-tree-pl-aie-test)
+add_custom_target(check-taskflow-heterogeneous-domain-search
+  COMMAND $<TARGET_FILE:taskflow-heterogeneous-domain-search-test>
+  DEPENDS taskflow-heterogeneous-domain-search-test)

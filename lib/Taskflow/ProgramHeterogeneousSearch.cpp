@@ -700,9 +700,15 @@ HeterogeneousDomainSearchResult orbit::taskflow::searchHeterogeneousDomainMappin
     }
   };
 
+  size_t dfsNodesVisited = 0;
   std::function<void(size_t)> dfsEdges = [&](size_t e) {
-    if (hitBudget)
+    if (hitBudget) {
       return;
+    }
+    if ((++dfsNodesVisited & 1023u) == 0u && timedOut()) {
+      hitBudget = true;
+      return;
+    }
     if (e == m) {
       evaluateComplete();
       return;
@@ -762,7 +768,6 @@ HeterogeneousDomainSearchResult orbit::taskflow::searchHeterogeneousDomainMappin
     }
   };
 
-  size_t dfsNodesVisited = 0;
   std::function<void(size_t)> dfsTasks = [&](size_t i) {
     if (hitBudget) {
       return;
@@ -1065,6 +1070,17 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
             aieAuto->getInteger("max_in_plio_128b").value_or(archMaxInPlios);
         int64_t maxCores =
             aieAuto->getInteger("max_aie_cores").value_or(archMaxCores);
+        if (ddrChannels <= 0 || maxInPlios <= 0 || maxCores <= 0 ||
+            !std::isfinite(coreGflops) || coreGflops <= 0.0 ||
+            !std::isfinite(plioGBs) || plioGBs <= 0.0 ||
+            !std::isfinite(ddrGBs) || ddrGBs <= 0.0 ||
+            !std::isfinite(elemBytes) || elemBytes <= 0.0 ||
+            !std::isfinite(wgtBits) || wgtBits <= 0.0 ||
+            !std::isfinite(wgtBytes) || wgtBytes < 0.0 ||
+            !std::isfinite(launchBaseMs) || launchBaseMs < 0.0) {
+          return fail(error, "invalid aie_2d_auto GEMM cost/channel parameters on task " +
+                                 tid->str());
+        }
         if (auto *arr = aieAuto->getArray("k_cascade_choices")) {
           kcList.clear();
           for (const auto &v : *arr)
@@ -1219,6 +1235,12 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
             aieAuto->getInteger("num_inputs").value_or(2);
         int64_t outGmioPerCore =
             aieAuto->getInteger("num_outputs").value_or(1);
+        if (!std::isfinite(singleCoreMs) || singleCoreMs < 0.0 ||
+            payloadBytes < 0 || !std::isfinite(memtileGBs) || memtileGBs < 0.0 ||
+            maxUnits <= 0 || inGmioPerCore < 0 || outGmioPerCore < 0) {
+          return fail(error, "invalid aie_2d_auto vector parameters on task " +
+                                 tid->str());
+        }
         int64_t archMaxInGmio = 0, archMaxOutGmio = 0;
         int64_t archVecMemtileFanout = 1;
         double gmioRoundtripLatMs = 0.0, gmioRoundtripBwBpMs = 0.0;

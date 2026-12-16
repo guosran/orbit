@@ -105,6 +105,15 @@ bool searchOptimalNPU1Schedule(const TaskflowMatmulOp &op,
                                NPU1SchedulePlan &bestPlan,
                                std::string &error,
                                const orbit::taskflow::StaticConfig *target) {
+  if (op.M <= 0 || op.K <= 0 || op.N <= 0) {
+    error = "NPU1 schedule search requires strictly positive M/K/N dimensions";
+    return false;
+  }
+  if (op.inType != "bf16" || (op.outType != "bf16" && op.outType != "f32")) {
+    error = "NPU1 schedule search only supports bf16 -> {bf16, f32} (got '" +
+            op.inType + "' -> '" + op.outType + "')";
+    return false;
+  }
   int64_t kLocalSramBytes = 65536;
   constexpr int64_t kStackBytes = 1024;
   constexpr int64_t kMaxBdSize3 = 64;
