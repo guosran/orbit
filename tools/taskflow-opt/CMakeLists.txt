@@ -1,5 +1,6 @@
 add_executable(taskflow-opt taskflow-opt.cpp)
 target_link_libraries(taskflow-opt PRIVATE MLIRTaskflowStructured MLIRTaskflow
+  ORBITBackendVEK280 ORBITBackendNPU1
   MLIRAffineDialect MLIRArithDialect MLIRMathDialect MLIRMemRefDialect MLIRFuncDialect
   MLIRParser MLIRIR MLIRSupport MLIRSCFDialect)
 if(ORBIT_ENABLE_AIR)

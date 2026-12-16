@@ -133,10 +133,22 @@ class CompiledPacker:
         direction: str = "pack",
         build_dir: Path = DEFAULT_BUILD_DIR,
     ):
+        if len(logical_shape) != len(axis_factors):
+            raise ValueError("logical_shape and axis_factors must have the same length")
+        flat = [int(x) for group in axis_factors for x in group]
+        if len(axis_order) != len(flat):
+            raise ValueError("axis_order length must match the flattened axis_factors length")
+        if direction not in ("pack", "unpack"):
+            raise ValueError("direction must be 'pack' or 'unpack'")
+        if element_bytes <= 0:
+            raise ValueError("element_bytes must be positive")
+        values = [*logical_shape, *(x for group in axis_factors for x in group), *axis_order]
+        if any(not isinstance(value, (int, np.integer)) or value < 0 for value in values):
+            raise ValueError("shape, factor, and axis_order values must be non-negative integers")
+
         self._native = _get_lib(build_dir)
         shape_arr = (ctypes.c_uint64 * len(logical_shape))(*logical_shape)
         counts_arr = (ctypes.c_uint32 * len(axis_factors))(*(len(f) for f in axis_factors))
-        flat = [int(x) for group in axis_factors for x in group]
         flat_arr = (ctypes.c_uint64 * len(flat))(*flat)
         order_arr = (ctypes.c_uint32 * len(axis_order))(*axis_order)
         err = ctypes.create_string_buffer(512)
@@ -154,6 +166,10 @@ class CompiledPacker:
 
     def execute_into(self, src: np.ndarray, dst: np.ndarray, num_threads: int = 0) -> None:
         """Pack/unpack directly from contiguous src into dst (e.g. mapped XRT BO)."""
+        if self._handle is None:
+            raise RuntimeError("Layout transform is closed")
+        if not dst.flags["WRITEABLE"]:
+            raise ValueError("dst array must be writable")
         if not src.flags["C_CONTIGUOUS"] or not dst.flags["C_CONTIGUOUS"]:
             raise ValueError("src and dst arrays must be C-contiguous")
         err = ctypes.create_string_buffer(512)
@@ -193,6 +209,16 @@ def check_dma_bd(
     tile_map = {"shim": 0, "shim_noc": 0, "mem": 1, "mem_tile": 1, "core": 2, "core_tile": 2}
     if tile not in tile_map:
         raise ValueError(f"Unknown tile kind: {tile}")
+    if len(sizes) != len(strides):
+        raise ValueError("sizes and strides must have the same length")
+    if len(sizes) == 0:
+        raise ValueError("sizes and strides must not be empty")
+    if element_bytes <= 0:
+        raise ValueError("element_bytes must be positive")
+    if offset < 0:
+        raise ValueError("offset must be non-negative")
+    if any(not isinstance(value, (int, np.integer)) or value < 0 for value in (*sizes, *strides)):
+        raise ValueError("sizes and strides must be non-negative integers")
     sz_arr = (ctypes.c_uint64 * len(sizes))(*sizes)
     st_arr = (ctypes.c_uint64 * len(strides))(*strides)
     req_bds = ctypes.c_uint64(0)

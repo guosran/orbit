@@ -1,5 +1,6 @@
 add_subdirectory(TaskflowDialect)
 add_subdirectory(Taskflow)
+add_subdirectory(Backend)
 if(ORBIT_ENABLE_AIR)
   add_subdirectory(TaskflowAIR)
 endif()
