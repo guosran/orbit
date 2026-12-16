@@ -23,10 +23,10 @@ namespace fs = std::filesystem;
 
 namespace taskflow {
 
-static std::string mlirTypeName(mlir::Type ty) {
+static std::string mlirTypeName(mlir::Type inputType) {
   std::string s;
   llvm::raw_string_ostream os(s);
-  ty.print(os);
+  inputType.print(os);
   return s;
 }
 
@@ -48,8 +48,9 @@ bool parseAmoebaTaskflowMatmuls(const std::string &mlirPath,
   ops.clear();
   std::string walkErr;
   module->walk([&](mlir::Operation *op) {
-    if (op->getName().getStringRef() != "linalg.matmul")
+    if (op->getName().getStringRef() != "linalg.matmul") {
       return;
+    }
     if (op->getNumOperands() < 3) {
       walkErr = "linalg.matmul has fewer than 3 operands in " + mlirPath;
       return;
@@ -71,21 +72,22 @@ bool parseAmoebaTaskflowMatmuls(const std::string &mlirPath,
       return;
     }
     std::string tname = "Task_" + std::to_string(ops.size());
-    for (mlir::Operation *p = op->getParentOp(); p; p = p->getParentOp()) {
-      if (p->getName().getStringRef() == "taskflow.task") {
-        if (auto sym = p->getAttrOfType<mlir::StringAttr>("sym_name"))
+    for (mlir::Operation *parentOp = op->getParentOp(); parentOp; parentOp = parentOp->getParentOp()) {
+      if (parentOp->getName().getStringRef() == "taskflow.task") {
+        if (auto sym = parentOp->getAttrOfType<mlir::StringAttr>("sym_name")) {
           tname = sym.getValue().str();
+        }
         break;
       }
     }
-    TaskflowMatmulOp m;
-    m.taskName = tname;
-    m.M = M;
-    m.K = K1;
-    m.N = N;
-    m.inType = mlirTypeName(aTy.getElementType());
-    m.outType = mlirTypeName(cTy.getElementType());
-    ops.push_back(std::move(m));
+    TaskflowMatmulOp matmulOp;
+    matmulOp.taskName = tname;
+    matmulOp.M = M;
+    matmulOp.K = K1;
+    matmulOp.N = N;
+    matmulOp.inType = mlirTypeName(aTy.getElementType());
+    matmulOp.outType = mlirTypeName(cTy.getElementType());
+    ops.push_back(std::move(matmulOp));
   });
 
   if (!walkErr.empty()) {
@@ -115,39 +117,44 @@ bool searchOptimalNPU1Schedule(const TaskflowMatmulOp &op,
   std::string deviceName = "npu1";
 
   if (target) {
-    if (target->arrayRows > 0) nRows = target->arrayRows;
-    if (target->arrayCols > 0) nCols = target->arrayCols;
-    for (const auto &d : target->domains) {
-      if (d.kind == "spatial_array") {
-        if (auto it = d.coordinates.find("rows"); it != d.coordinates.end() && it->second > 0)
+    if (target->arrayRows > 0) { nRows = target->arrayRows; }
+    if (target->arrayCols > 0) { nCols = target->arrayCols; }
+    for (const auto &domain : target->domains) {
+      if (domain.kind == "spatial_array") {
+        if (auto it = domain.coordinates.find("rows"); it != domain.coordinates.end() && it->second > 0) {
           nRows = it->second;
-        if (auto it = d.coordinates.find("cols"); it != d.coordinates.end() && it->second > 0)
+        }
+        if (auto it = domain.coordinates.find("cols"); it != domain.coordinates.end() && it->second > 0) {
           nCols = it->second;
+        }
       }
     }
-    for (const auto &m : target->memories) {
-      if ((m.kind.find("l1") != std::string::npos ||
-           m.kind.find("local") != std::string::npos ||
-           m.id.find("l1") != std::string::npos) &&
-          m.capacityBytes > 0) {
-        kLocalSramBytes = m.capacityBytes;
+    for (const auto &memory : target->memories) {
+      if ((memory.kind.find("l1") != std::string::npos ||
+           memory.kind.find("local") != std::string::npos ||
+           memory.id.find("l1") != std::string::npos) &&
+          memory.capacityBytes > 0) {
+        kLocalSramBytes = memory.capacityBytes;
       }
-      if ((m.kind.find("ddr") != std::string::npos ||
-           m.kind.find("system") != std::string::npos ||
-           m.kind.find("dram") != std::string::npos) &&
-          m.bandwidthBytesPerMs > 0.0) {
-        hostBwGBs = m.bandwidthBytesPerMs / 1e6;
+      if ((memory.kind.find("ddr") != std::string::npos ||
+           memory.kind.find("system") != std::string::npos ||
+           memory.kind.find("dram") != std::string::npos) &&
+          memory.bandwidthBytesPerMs > 0.0) {
+        hostBwGBs = memory.bandwidthBytesPerMs / 1e6;
       }
     }
-    for (const auto &l : target->links) {
-      if (l.maxStrideBytes > 0)
-        kMaxBdStrideBytes = std::min(kMaxBdStrideBytes, l.maxStrideBytes);
+    for (const auto &link : target->links) {
+      if (link.maxStrideBytes > 0) {
+        kMaxBdStrideBytes = std::min(kMaxBdStrideBytes, link.maxStrideBytes);
+      }
     }
-    if (target->clockFreqMHz > 0.0)
+    if (target->clockFreqMHz > 0.0) {
       peakTflops = (target->clockFreqMHz / 1000.0) * double(nRows * nCols) * 0.103;
+    }
     if (target->name.find("npu2") != std::string::npos ||
-        target->name.find("aie2p") != std::string::npos)
+        target->name.find("aie2p") != std::string::npos) {
       deviceName = "npu2";
+    }
   }
 
   const int64_t inBytes = (op.inType == "bf16") ? 2 : 4;
@@ -162,20 +169,21 @@ bool searchOptimalNPU1Schedule(const TaskflowMatmulOp &op,
   bool found = false;
   int64_t evaluated = 0, rejSram = 0, rejDma = 0;
 
-  for (const auto &tc : tiles) {
-    if (op.M % (tc.m * nRows) != 0 || op.K % tc.k != 0 || op.N % (tc.n * nCols) != 0)
+  for (const auto &tileCand : tiles) {
+    if (op.M % (tileCand.m * nRows) != 0 || op.K % tileCand.k != 0 || op.N % (tileCand.n * nCols) != 0) {
       continue;
-    int64_t l1Bytes = 2 * (tc.m * tc.k * inBytes + tc.k * tc.n * inBytes + tc.m * tc.n * outBytes) + kStackBytes;
+    }
+    int64_t l1Bytes = 2 * (tileCand.m * tileCand.k * inBytes + tileCand.k * tileCand.n * inBytes + tileCand.m * tileCand.n * outBytes) + kStackBytes;
     if (l1Bytes > kLocalSramBytes) {
       rejSram += 4;
       continue;
     }
 
-    int64_t M_blocks = op.M / (tc.m * nRows);
-    int64_t K_div_k = op.K / tc.k;
-    int64_t N_blocks = op.N / (tc.n * nCols);
-    int64_t n_block = tc.n * nCols;
-    int64_t half_n_block = tc.n * std::max<int64_t>(1, nCols / 2);
+    int64_t M_blocks = op.M / (tileCand.m * nRows);
+    int64_t K_div_k = op.K / tileCand.k;
+    int64_t N_blocks = op.N / (tileCand.n * nCols);
+    int64_t n_block = tileCand.n * nCols;
+    int64_t half_n_block = tileCand.n * std::max<int64_t>(1, nCols / 2);
 
     for (bool bPacked5D : {false, true}) {
       for (bool dualPort : {false, true}) {
@@ -183,8 +191,9 @@ bool searchOptimalNPU1Schedule(const TaskflowMatmulOp &op,
         if (dualPort && (nRows < 2 || nCols < 4 || (nRows % 2 != 0) || (nCols % 2 != 0))) {
           continue;
         }
-        if (!bPacked5D && dualPort)
+        if (!bPacked5D && dualPort) {
           continue;
+        }
 
         // Check if single-BD packed B fits 4 MiB stride & Size3 <= 64
         int64_t bBlockElems = op.K * (dualPort ? half_n_block : n_block);
@@ -193,15 +202,15 @@ bool searchOptimalNPU1Schedule(const TaskflowMatmulOp &op,
         // Hardware AIE2 4D ShimDMA legality check
         if (!bPacked5D) {
           // Row-major B: sizes=[K_div_k, nCols, k, n], strides=[k*N, n, N, 1]
-          if (K_div_k > kMaxBdSize3 || tc.k > kMaxBdSizeInner || tc.n > kMaxBdSizeInner ||
-              tc.k * op.N * inBytes > kMaxBdStrideBytes) {
+          if (K_div_k > kMaxBdSize3 || tileCand.k > kMaxBdSizeInner || tileCand.n > kMaxBdSizeInner ||
+              tileCand.k * op.N * inBytes > kMaxBdStrideBytes) {
             rejDma++;
             continue;
           }
         } else {
           // 5D-packed B: when !singleBdB, K_div_k is emitted on outermost dim 3 (limit kMaxBdSize3=64).
           int64_t maxKDiv = singleBdB ? kMaxBdSizeInner : kMaxBdSize3;
-          if (K_div_k > maxKDiv || tc.n > kMaxBdSizeInner) {
+          if (K_div_k > maxKDiv || tileCand.n > kMaxBdSizeInner) {
             rejDma++;
             continue;
           }
@@ -213,9 +222,9 @@ bool searchOptimalNPU1Schedule(const TaskflowMatmulOp &op,
         // Peak 16-core AIE2 BF16 effective compute ~ 1.65 TFLOP/s at 64x64x64,
         // penalized for smaller K/M/N tiles (microkernel loop & zeroing overhead).
         double flops = 2.0 * static_cast<double>(op.M) * static_cast<double>(op.K) * static_cast<double>(op.N);
-        double tileEff = (static_cast<double>(tc.m) / 64.0) * 0.25 +
-                         (static_cast<double>(tc.k) / 64.0) * 0.40 +
-                         (static_cast<double>(tc.n) / 64.0) * 0.35;
+        double tileEff = (static_cast<double>(tileCand.m) / 64.0) * 0.25 +
+                         (static_cast<double>(tileCand.k) / 64.0) * 0.40 +
+                         (static_cast<double>(tileCand.n) / 64.0) * 0.35;
         double effTflops = peakTflops * (0.28 + 0.72 * tileEff);
         double computeMs = (flops / (effTflops * 1e12)) * 1e3;
 
@@ -225,8 +234,9 @@ bool searchOptimalNPU1Schedule(const TaskflowMatmulOp &op,
         double bBytes = static_cast<double>(M_blocks) * op.K * op.N * inBytes;
         double cBytes = static_cast<double>(op.M) * op.N * outBytes;
         double bwGBs = dualPort ? hostBwGBs : (hostBwGBs * 0.5);
-        if (!bPacked5D)
+        if (!bPacked5D) {
           bwGBs *= (op.N >= 2048 ? 0.58 : 0.85);
+        }
         double dmaMs = ((aBytes + bBytes + cBytes) / (bwGBs * 1e9)) * 1e3;
 
         // Inter-M-block pipeline-drain barrier penalty (~25 us per barrier)
@@ -237,9 +247,9 @@ bool searchOptimalNPU1Schedule(const TaskflowMatmulOp &op,
           bestScore = totalMs;
           found = true;
           bestPlan.deviceName = deviceName;
-          bestPlan.m = tc.m;
-          bestPlan.k = tc.k;
-          bestPlan.n = tc.n;
+          bestPlan.m = tileCand.m;
+          bestPlan.k = tileCand.k;
+          bestPlan.n = tileCand.n;
           bestPlan.nRows = nRows;
           bestPlan.nCols = nCols;
           bestPlan.bPacked5D = bPacked5D;
@@ -346,16 +356,19 @@ bool emitNPU1AieMlir(const TaskflowMatmulOp &op,
       int64_t row = h * rowsPerPort + rOff;
       os << "    aie.objectfifo @memA_" << row << "(%mem_tile_" << h << "_1 dimensionsToStream "
          << aDims.str() << ", {";
-      for (int64_t c = 0; c < nCols; ++c)
+      for (int64_t c = 0; c < nCols; ++c) {
         os << (c ? ", " : "") << "%tile_" << c << "_" << (row + 2);
+      }
       os << "}, 2 : i32) : !aie.objectfifo<memref<" << m << "x" << k << "x" << inTy << ">>\n";
     }
     os << "    aie.objectfifo.link [@inA_" << h << "] -> [";
-    for (int64_t rOff = 0; rOff < rowsPerPort; ++rOff)
+    for (int64_t rOff = 0; rOff < rowsPerPort; ++rOff) {
       os << (rOff ? ", " : "") << "@memA_" << (h * rowsPerPort + rOff);
+    }
     os << "]([] [";
-    for (int64_t rOff = 0; rOff < rowsPerPort; ++rOff)
+    for (int64_t rOff = 0; rOff < rowsPerPort; ++rOff) {
       os << (rOff ? ", " : "") << (rOff * m * k);
+    }
     os << "])\n";
   }
 
@@ -367,16 +380,19 @@ bool emitNPU1AieMlir(const TaskflowMatmulOp &op,
       int64_t col = h * colsPerPort + cOff;
       os << "    aie.objectfifo @memB_" << col << "(%mem_tile_" << shimCol << "_1 dimensionsToStream "
          << bDims.str() << ", {";
-      for (int64_t r = 0; r < nRows; ++r)
+      for (int64_t r = 0; r < nRows; ++r) {
         os << (r ? ", " : "") << "%tile_" << col << "_" << (r + 2);
+      }
       os << "}, 2 : i32) : !aie.objectfifo<memref<" << k << "x" << n << "x" << inTy << ">>\n";
     }
     os << "    aie.objectfifo.link [@inB_" << h << "] -> [";
-    for (int64_t cOff = 0; cOff < colsPerPort; ++cOff)
+    for (int64_t cOff = 0; cOff < colsPerPort; ++cOff) {
       os << (cOff ? ", " : "") << "@memB_" << (h * colsPerPort + cOff);
+    }
     os << "]([] [";
-    for (int64_t cOff = 0; cOff < colsPerPort; ++cOff)
+    for (int64_t cOff = 0; cOff < colsPerPort; ++cOff) {
       os << (cOff ? ", " : "") << (cOff * k * n);
+    }
     os << "])\n";
   }
 
@@ -503,16 +519,19 @@ bool emitNPU1AieMlir(const TaskflowMatmulOp &op,
         os << "      } {" << (isLastMb ? "issue_token = true, " : "")
            << "repeat_count = " << (N_blocks - 1) << " : i32}\n";
         os << "      aiex.dma_start_task(%t" << id << ")\n";
-        if (isLastMb)
+        if (isLastMb) {
           finalOutTasks.push_back(id);
-        else
+        } else {
           freeTasks.push_back(id);
+        }
       }
     }
-    for (int id : finalOutTasks)
+    for (int id : finalOutTasks) {
       os << "      aiex.dma_await_task(%t" << id << ")\n";
-    for (int id : freeTasks)
+    }
+    for (int id : freeTasks) {
       os << "      aiex.dma_free_task(%t" << id << ")\n";
+    }
   } else {
     for (int64_t mb = 0; mb < M_blocks; ++mb) {
       for (int64_t nb0 = 0; nb0 < N_blocks; nb0 += nbChunk) {
@@ -589,10 +608,12 @@ bool emitNPU1AieMlir(const TaskflowMatmulOp &op,
           os << "      aiex.dma_start_task(%t" << id << ")\n";
           waitTasks.push_back(id);
         }
-        for (int id : waitTasks)
+        for (int id : waitTasks) {
           os << "      aiex.dma_await_task(%t" << id << ")\n";
-        for (int id : freeTasks)
+        }
+        for (int id : freeTasks) {
           os << "      aiex.dma_free_task(%t" << id << ")\n";
+        }
       }
     }
   }

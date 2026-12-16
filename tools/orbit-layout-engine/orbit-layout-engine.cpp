@@ -125,9 +125,9 @@ int cmdPlanQwenDown(int argc, char **argv) {
   // BF16, shared by prefill (M=128 -> 2 M-blocks of 64) and decode (M=32 -> 1
   // M-block of 32, l1_m=8 x 4 rows), both consuming (n=32, k=256, cols).
   const uint64_t N = 2048, K = 11008, nTile = 32, kTile = 256;
-  if (N % (nTile * cols) != 0) {
-    std::cerr << "cols=" << cols << " does not divide N/nTile=" << (N / nTile)
-              << "\n";
+  if (cols == 0 || cols > N / nTile || (N / nTile) % cols != 0) {
+    std::cerr << "cols=" << cols << " must be positive and divide N/nTile="
+              << (N / nTile) << "\n";
     return 2;
   }
 
@@ -444,6 +444,12 @@ int cmdSwizzleCheck(int argc, char **argv) {
       bankWidthBytes = static_cast<uint32_t>(std::stoul(argv[++i]));
     else if (a == "--elem-bytes" && i + 1 < argc)
       elemBytes = static_cast<uint32_t>(std::stoul(argv[++i]));
+  }
+  if (elemBytes == 0 || bankWidthBytes == 0 ||
+      bankWidthBytes % elemBytes != 0) {
+    std::cerr << "Invalid swizzle parameters: require elemBytes>0, "
+                 "bankWidthBytes>0, and bankWidthBytes%elemBytes==0\n";
+    return 2;
   }
   std::string err;
   PhysicalLayout rm, swizzled;

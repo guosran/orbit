@@ -415,9 +415,10 @@ bool TargetLayoutSpec::fromJsonFile(const std::string &path,
   }
 
   double cols = 0, rows = 0;
-  if (!findNum("array_cols", cols) || cols <= 0 ||
-      !findNum("array_rows", rows) || rows <= 0) {
-    error = "Target architecture JSON missing positive array_cols/array_rows: " +
+  if (!findNum("array_cols", cols) || !std::isfinite(cols) || cols <= 0 ||
+      cols > 1024.0 || !findNum("array_rows", rows) || !std::isfinite(rows) ||
+      rows <= 0 || rows > 1024.0) {
+    error = "Target architecture JSON missing valid array_cols/array_rows (1..1024): " +
             path;
     return false;
   }
