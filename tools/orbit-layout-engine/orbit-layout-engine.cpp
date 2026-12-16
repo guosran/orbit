@@ -350,6 +350,12 @@ int cmdBenchPack(int argc, char **argv) {
       compareLegacy = true;
   }
 
+  if (cols == 0 || nTile == 0 || kTile == 0 || iters <= 0 ||
+      N % (cols * nTile) != 0 || K % kTile != 0) {
+    std::cerr << "Invalid parameters: require cols>0, nTile>0, kTile>0, "
+                 "iters>0, N%(cols*nTile)==0, and K%kTile==0\n";
+    return 1;
+  }
   std::string err;
   PhysicalLayout rm, packed;
   if (!PhysicalLayout::rowMajor({N, K}, rm, err) ||
@@ -368,8 +374,9 @@ int cmdBenchPack(int argc, char **argv) {
 
   const size_t bytes = compiled.totalBytes();
   std::vector<uint16_t> src(N * K);
-  for (size_t i = 0; i < src.size(); ++i)
+  for (size_t i = 0; i < src.size(); ++i) {
     src[i] = static_cast<uint16_t>((i * 2654435761ULL) >> 16);
+  }
   std::vector<uint16_t> dst(N * K, 0);
 
   // Warmup
@@ -380,10 +387,10 @@ int cmdBenchPack(int argc, char **argv) {
 
   double bestMs = 1e30, sumMs = 0.0;
   for (int it = 0; it < iters; ++it) {
-    auto t0 = std::chrono::steady_clock::now();
+    auto startTime = std::chrono::steady_clock::now();
     compiled.execute(src.data(), bytes, dst.data(), bytes, err, threads);
     double ms = std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - t0)
+                    std::chrono::steady_clock::now() - startTime)
                     .count();
     bestMs = std::min(bestMs, ms);
     sumMs += ms;

@@ -832,37 +832,59 @@ bool orbit::taskflow::evaluateHeterogeneousDomainMapping(
     const StaticConfig &target, const HeterogeneousDomainMappingChoice &choice,
     HeterogeneousDomainMappingResult &result, std::string &error) {
   result = {};
-  if (!validateMemoryArchitecture(target, error))
+  if (!validateMemoryArchitecture(target, error)) {
     return false;
-  if (choice.tasks.empty())
+  }
+  if (choice.tasks.empty()) {
     return fail(error, "at least one task is required for domain mapping");
-  const size_t n = choice.tasks.size();
+  }
+  if (!std::isfinite(choice.submissionLatencyMs) ||
+      choice.submissionLatencyMs < 0.0) {
+    return fail(error, "submissionLatencyMs must be finite and non-negative");
+  }
+  std::string resolvedHostDomain = choice.hostDomain;
+  if (resolvedHostDomain.empty()) {
+    for (const auto &domain : target.domains) {
+      if (domain.kind == "host") {
+        resolvedHostDomain = domain.id;
+        break;
+      }
+    }
+  }
+  const size_t taskCount = choice.tasks.size();
   std::set<size_t> cuts;
-  for (auto c : choice.cuts) {
-    if (c == 0 || c >= n || !cuts.insert(c).second)
+  for (auto cutIndex : choice.cuts) {
+    if (cutIndex == 0 || cutIndex >= taskCount || !cuts.insert(cutIndex).second) {
       return fail(error, "invalid or duplicate region cut index");
+    }
   }
 
   // 1. Validate every task's domain, resource ownership, and memory access.
   std::vector<std::map<std::string, int64_t>> spatialDemands;
-  for (size_t i = 0; i < n; ++i) {
-    const auto &t = choice.tasks[i];
-    if (!programOwnerExists(target, t.domain))
-      return fail(error, "unknown task domain: " + t.domain);
+  for (size_t i = 0; i < taskCount; ++i) {
+    const auto &task = choice.tasks[i];
+    if (!programOwnerExists(target, task.domain)) {
+      return fail(error, "unknown task domain: " + task.domain);
+    }
     std::string owner;
-    if (!programResourceOwner(target, t.resource, owner, error))
+    if (!programResourceOwner(target, task.resource, owner, error)) {
       return false;
-    if (!programDomainContains(target, t.domain, owner))
-      return fail(error, "resource " + t.resource + " is outside domain " +
-                             t.domain);
-    if (!memoryAccessible(target, t.memory, t.resource))
-      return fail(error, "memory " + t.memory + " not accessible by " +
-                             t.resource);
-    if (t.computeMs < 0.0)
-      return fail(error, "negative task computeMs on task " + t.id);
-    if (!t.staticResourceDemands.empty())
-      spatialDemands.push_back(t.staticResourceDemands);
-    result.computeMs += t.computeMs;
+    }
+    if (!programDomainContains(target, task.domain, owner)) {
+      return fail(error, "resource " + task.resource + " is outside domain " +
+                             task.domain);
+    }
+    if (!memoryAccessible(target, task.memory, task.resource)) {
+      return fail(error, "memory " + task.memory + " not accessible by " +
+                             task.resource);
+    }
+    if (!std::isfinite(task.computeMs) || task.computeMs < 0.0) {
+      return fail(error, "invalid task computeMs on task " + task.id);
+    }
+    if (!task.staticResourceDemands.empty()) {
+      spatialDemands.push_back(task.staticResourceDemands);
+    }
+    result.computeMs += task.computeMs;
   }
 
   // 2. Resolve and validate every edge's link path, DMA capability, and static
@@ -876,73 +898,99 @@ bool orbit::taskflow::evaluateHeterogeneousDomainMapping(
   std::vector<ResolvedEdge> resolvedEdges;
   std::set<std::pair<size_t, size_t>> streamingPairs;
   std::set<std::string> instantiatedActiveLinks;
-  for (const auto &e : choice.edges) {
-    if (e.producerTask >= n || e.consumerTask >= n ||
-        e.producerTask >= e.consumerTask)
+  for (const auto &edge : choice.edges) {
+    if (edge.producerTask >= taskCount || edge.consumerTask >= taskCount ||
+        edge.producerTask >= edge.consumerTask) {
       return fail(error, "edges must form a forward topological DAG");
+    }
+    if (edge.dims <= 0 || edge.maxStrideBytes < 0 || edge.streamTiles <= 0 ||
+        edge.payloadBytes < 0) {
+      return fail(error, "invalid edge transfer geometry or streamTiles");
+    }
+    const std::string &prodMem = choice.tasks[edge.producerTask].memory;
+    const std::string &consMem = choice.tasks[edge.consumerTask].memory;
     std::vector<std::string> linkIds;
-    if (!e.linkId.empty()) {
-      linkIds.push_back(e.linkId);
-    } else if (choice.tasks[e.producerTask].memory !=
-               choice.tasks[e.consumerTask].memory) {
-      if (!findMemoryPath(target, choice.tasks[e.producerTask].memory,
-                          choice.tasks[e.consumerTask].memory, linkIds, error))
+    if (!edge.linkId.empty()) {
+      auto explicitLink = programLink(target, edge.linkId);
+      if (!explicitLink) {
+        return fail(error, "unknown link id: " + edge.linkId);
+      }
+      if (explicitLink->source != prodMem || explicitLink->target != consMem) {
+        return fail(error, "explicit link " + edge.linkId +
+                               " endpoints do not match producer/consumer memories");
+      }
+      linkIds.push_back(edge.linkId);
+    } else if (prodMem != consMem) {
+      if (!findMemoryPath(target, prodMem, consMem, linkIds, error)) {
         return false;
+      }
     }
-    ResolvedEdge re{e.producerTask, e.consumerTask, !linkIds.empty(), 0.0, 0.0};
-    for (const auto &lid : linkIds) {
-      auto link = programLink(target, lid);
-      if (!link)
-        return fail(error, "unknown link id: " + lid);
-      if (!checkLinkDmaCapability(*link, e.dims, e.maxStrideBytes,
-                                  e.payloadBytes, error))
+    ResolvedEdge resolved{edge.producerTask, edge.consumerTask,
+                          !linkIds.empty(), 0.0, 0.0};
+    for (const auto &linkId : linkIds) {
+      auto link = programLink(target, linkId);
+      if (!link) {
+        return fail(error, "unknown link id: " + linkId);
+      }
+      if (!checkLinkDmaCapability(*link, edge.dims, edge.maxStrideBytes,
+                                  edge.payloadBytes, error)) {
         return false;
-      if (link->transferMode != "streaming")
-        re.streaming = false;
-      re.fillLatencyMs += link->latencyMs;
-      re.totalTransferMs +=
-          estimateLinkTransferMs(*link, e.payloadBytes, e.streamTiles);
+      }
+      if (link->transferMode != "streaming") {
+        resolved.streaming = false;
+      }
+      resolved.fillLatencyMs += link->latencyMs;
+      double hopMs = 0.0;
+      if (!tryEstimateLinkTransferMs(*link, edge.payloadBytes, edge.streamTiles,
+                                     hopMs, error)) {
+        return false;
+      }
+      resolved.totalTransferMs += hopMs;
       if (!link->staticResourceDemands.empty() &&
-          instantiatedActiveLinks.insert(link->id).second)
+          instantiatedActiveLinks.insert(link->id).second) {
         spatialDemands.push_back(link->staticResourceDemands);
+      }
     }
-    if (linkIds.empty())
-      re.streaming = false;
-    if (re.streaming)
-      streamingPairs.insert({re.prod, re.cons});
-    result.transferMs += re.totalTransferMs;
-    resolvedEdges.push_back(re);
+    if (linkIds.empty()) {
+      resolved.streaming = false;
+    }
+    if (resolved.streaming) {
+      streamingPairs.insert({resolved.prod, resolved.cons});
+    }
+    result.transferMs += resolved.totalTransferMs;
+    resolvedEdges.push_back(resolved);
   }
 
   // 3. Verify global spatial-static fabric budget across all co-resident PL
   // nodes and active transforming links (LUT/FF/BRAM/URAM/DSP/PLIO).
   if (!checkStaticSpatialBudget(target, spatialDemands,
-                                result.usedSpatialResources, error))
+                                result.usedSpatialResources, error)) {
     return false;
+  }
 
   // 4. Partition tasks into execution slices & count host submissions.
-  // When chainStreamingRegions is true, non-host tasks connected by any
-  // streaming edge (including non-adjacent topological edges) stay in the same
-  // accelerator region, avoiding intermediate host submit/wait boundaries.
   auto hasStreamingFromRange = [&](size_t rangeBegin, size_t rangeEnd,
                                    size_t cons) {
-    for (size_t p = rangeBegin; p < rangeEnd; ++p)
-      if (streamingPairs.count({p, cons}) > 0)
+    for (size_t prod = rangeBegin; prod < rangeEnd; ++prod) {
+      if (streamingPairs.count({prod, cons}) > 0) {
         return true;
+      }
+    }
     return false;
   };
-  for (size_t begin = 0; begin < n;) {
+  for (size_t begin = 0; begin < taskCount;) {
     size_t end = begin + 1;
-    while (end < n && !cuts.count(end)) {
+    while (end < taskCount && !cuts.count(end)) {
       const bool sameDomain =
           choice.tasks[end].domain == choice.tasks[end - 1].domain;
       const bool chainedStream =
           choice.chainStreamingRegions &&
-          choice.tasks[end].domain != choice.hostDomain &&
-          choice.tasks[begin].domain != choice.hostDomain &&
+          choice.tasks[end].domain != resolvedHostDomain &&
+          choice.tasks[begin].domain != resolvedHostDomain &&
           hasStreamingFromRange(begin, end, end);
-      if (!sameDomain && !chainedStream)
+      if (!sameDomain && !chainedStream) {
         break;
+      }
       ++end;
     }
     HeterogeneousExecutionSlice slice;
@@ -953,86 +1001,99 @@ bool orbit::taskflow::evaluateHeterogeneousDomainMapping(
     begin = end;
   }
 
-  std::vector<size_t> taskSlice(n, 0);
-  for (size_t s = 0; s < result.slices.size(); ++s) {
-    for (size_t t = result.slices[s].beginTask; t < result.slices[s].endTask;
-         ++t)
-      taskSlice[t] = s;
-    if (result.slices[s].device != choice.hostDomain)
+  std::vector<size_t> taskSlice(taskCount, 0);
+  for (size_t sliceIdx = 0; sliceIdx < result.slices.size(); ++sliceIdx) {
+    for (size_t taskIdx = result.slices[sliceIdx].beginTask;
+         taskIdx < result.slices[sliceIdx].endTask; ++taskIdx) {
+      taskSlice[taskIdx] = sliceIdx;
+    }
+    if (result.slices[sliceIdx].device != resolvedHostDomain) {
       result.submissionCount += 1;
+    }
   }
   result.submissionMs =
       static_cast<double>(result.submissionCount) * choice.submissionLatencyMs;
 
   // 5. Compute topological DAG makespan with true multi-capacity temporal
-  // resource slots, data-dependency-driven scheduling (no artificial cross-slice
-  // barrier between independent branches), and streaming producer-consumer overlap.
-  result.taskStartMs.assign(n, 0.0);
-  result.taskEndMs.assign(n, 0.0);
+  // resource slots, strict capacity checking, and slice launch causality.
+  constexpr int64_t kMaxTrackedSlots = 4096;
+  result.taskStartMs.assign(taskCount, 0.0);
+  result.taskEndMs.assign(taskCount, 0.0);
   std::vector<double> sliceStartMs(result.slices.size(), 0.0);
   std::vector<double> sliceEndMs(result.slices.size(), 0.0);
   std::map<std::string, std::vector<double>> resourceSlotFreeMs;
-  for (const auto &r : target.resources) {
-    if (r.capacity > 0)
-      resourceSlotFreeMs[r.id].assign(
-          static_cast<size_t>(std::min<int64_t>(r.capacity, 4096)), 0.0);
+  for (const auto &resource : target.resources) {
+    if (resource.capacity > 0) {
+      resourceSlotFreeMs[resource.id].assign(
+          static_cast<size_t>(std::min<int64_t>(resource.capacity, kMaxTrackedSlots)),
+          0.0);
+    }
   }
-  for (size_t i = 0; i < n; ++i) {
+  for (size_t i = 0; i < taskCount; ++i) {
     double start = 0.0;
     double minFinish = 0.0;
     const size_t mySlice = taskSlice[i];
-    // Respect true resource capacity: a task consuming `units` slots on a
-    // resource of capacity C waits only for the `units`-th earliest free slot.
     const std::string &resId = choice.tasks[i].resource;
+    const StaticResource *targetRes = programResource(target, resId);
     int64_t resDemand = 1;
-    if (auto itD = choice.tasks[i].staticResourceDemands.find(resId);
-        itD != choice.tasks[i].staticResourceDemands.end() && itD->second > 0)
-      resDemand = itD->second;
+    if (auto itDemand = choice.tasks[i].staticResourceDemands.find(resId);
+        itDemand != choice.tasks[i].staticResourceDemands.end() &&
+        itDemand->second > 0) {
+      resDemand = itDemand->second;
+    }
+    if (targetRes && (resDemand > targetRes->capacity || resDemand > kMaxTrackedSlots)) {
+      return fail(error, "task " + choice.tasks[i].id + " resource demand (" +
+                             std::to_string(resDemand) + ") exceeds capacity on " +
+                             resId);
+    }
     auto &slots = resourceSlotFreeMs[resId];
-    if (slots.empty())
+    if (slots.empty()) {
       slots.push_back(0.0);
-    size_t units = static_cast<size_t>(
-        std::min<int64_t>(resDemand, static_cast<int64_t>(slots.size())));
+    }
+    size_t units = static_cast<size_t>(resDemand);
     std::sort(slots.begin(), slots.end());
     start = std::max(start, slots[units - 1]);
 
     bool hasIncomingEdge = false;
-    for (const auto &re : resolvedEdges) {
-      if (re.cons != i)
+    for (const auto &resolved : resolvedEdges) {
+      if (resolved.cons != i) {
         continue;
+      }
       hasIncomingEdge = true;
-      if (re.streaming) {
-        // Streaming pipeline: consumer starts after pipeline fill latency and
-        // completes no earlier than producer completion + drain latency or
-        // total streaming transfer duration.
-        start = std::max(start, result.taskStartMs[re.prod] + re.fillLatencyMs);
+      if (resolved.streaming) {
+        start = std::max(start,
+                         result.taskStartMs[resolved.prod] + resolved.fillLatencyMs);
         minFinish = std::max(
             minFinish,
-            std::max(result.taskEndMs[re.prod] + re.fillLatencyMs,
-                     result.taskStartMs[re.prod] + re.totalTransferMs));
+            std::max(result.taskEndMs[resolved.prod] + resolved.fillLatencyMs,
+                     result.taskStartMs[resolved.prod] + resolved.totalTransferMs));
       } else {
-        // Materialized buffer: consumer waits for producer + full transfer.
-        start =
-            std::max(start, result.taskEndMs[re.prod] + re.totalTransferMs);
+        start = std::max(start,
+                         result.taskEndMs[resolved.prod] + resolved.totalTransferMs);
       }
     }
-    // Charge region launch overhead at the first task of a non-host slice.
-    if (i == result.slices[mySlice].beginTask &&
-        result.slices[mySlice].device != choice.hostDomain) {
-      // If this non-host slice has no incoming edge from an earlier slice, it
-      // still cannot launch before the host submits it; if it has edges, launch
-      // latency is added on top of its ready time.
-      if (!hasIncomingEdge && mySlice > 0 &&
-          result.slices[mySlice - 1].device == choice.hostDomain)
-        start = std::max(start, sliceStartMs[mySlice - 1]);
-      start += choice.submissionLatencyMs;
+    // Enforce non-host slice launch causality:
+    // - first task of a non-host slice pays submissionLatencyMs
+    // - subsequent tasks in the same non-host slice cannot start before slice launch
+    if (result.slices[mySlice].device != resolvedHostDomain) {
+      if (i == result.slices[mySlice].beginTask) {
+        if (!hasIncomingEdge && mySlice > 0 &&
+            result.slices[mySlice - 1].device == resolvedHostDomain) {
+          start = std::max(start, sliceStartMs[mySlice - 1]);
+        }
+        start += choice.submissionLatencyMs;
+      } else {
+        start = std::max(start, sliceStartMs[mySlice]);
+      }
     }
     result.taskStartMs[i] = start;
     result.taskEndMs[i] = std::max(start + choice.tasks[i].computeMs, minFinish);
-    for (size_t u = 0; u < units; ++u)
+    for (size_t u = 0; u < units; ++u) {
       slots[u] = result.taskEndMs[i];
-    if (i == result.slices[mySlice].beginTask)
+    }
+    if (i == result.slices[mySlice].beginTask) {
       sliceStartMs[mySlice] = start;
+    }
     sliceEndMs[mySlice] = std::max(sliceEndMs[mySlice], result.taskEndMs[i]);
     result.makespanMs = std::max(result.makespanMs, result.taskEndMs[i]);
   }

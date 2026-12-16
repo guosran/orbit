@@ -163,12 +163,30 @@ bool orbit::taskflow::validateMemoryArchitecture(const StaticConfig &c,
   for (const auto &r : c.resources)
     if (!sharedVisit(r))
       return fail(e, "invalid/cyclic shared resource reference");
+  if (!std::isfinite(c.clockFreqMHz) || c.clockFreqMHz < 0.0 ||
+      c.arrayCols < 0 || c.arrayRows < 0) {
+    return fail(e, "invalid target clock_freq_mhz or array dimensions");
+  }
   ids.clear();
   for (const auto &m : c.memories) {
     if (m.id.empty() || !ids.insert(m.id).second || m.capacityBytes <= 0 ||
         m.alignmentBytes <= 0 || !domain(m.domain) ||
-        (m.accessibleDevices.empty() && m.accessibleResources.empty()))
+        (m.accessibleDevices.empty() && m.accessibleResources.empty())) {
       return fail(e, "invalid memory/domain/capacity/access");
+    }
+    if (m.numBanks < 0 || m.bankWidthBytes < 0 || m.readPorts < 0 ||
+        m.writePorts < 0 || m.physicalChannels < 0 ||
+        !std::isfinite(m.accessCycles) || m.accessCycles < 0.0 ||
+        !std::isfinite(m.bandwidthBytesPerMs) || m.bandwidthBytesPerMs < 0.0 ||
+        !std::isfinite(m.contentionPenaltyPerExtraPort) ||
+        m.contentionPenaltyPerExtraPort < 0.0) {
+      return fail(e, "invalid memory bank/port/bandwidth/contention parameters");
+    }
+    for (const auto &latEntry : m.accessorLatencyCycles) {
+      if (!std::isfinite(latEntry.second) || latEntry.second < 0.0) {
+        return fail(e, "invalid memory accessor_latency_cycles value");
+      }
+    }
     if (!m.capacityKnown && m.capacityBytes != INT64_MAX)
       return fail(
           e,
@@ -209,9 +227,31 @@ bool orbit::taskflow::validateMemoryArchitecture(const StaticConfig &c,
       return fail(e, "invalid transfer path/resource/domain/cost");
     for (const auto &demand : l.staticResourceDemands) {
       auto target = resource(c, demand.first);
-      if (!target || demand.second <= 0)
+      if (!target || demand.second <= 0) {
         return fail(e, "invalid link static resource demand: " + demand.first);
+      }
     }
+  }
+  auto validateAuxiliaryTransfers = [&](const std::vector<StaticTransfer> &list,
+                                        const char *kindName) -> bool {
+    std::set<std::string> auxIds;
+    for (const auto &item : list) {
+      if (item.id.empty() || !auxIds.insert(item.id).second ||
+          !domain(item.domain) || !std::isfinite(item.latencyMs) ||
+          item.latencyMs < 0.0 || !std::isfinite(item.bandwidthBytesPerMs) ||
+          item.bandwidthBytesPerMs < 0.0) {
+        return fail(e, std::string("invalid ") + kindName + " entry");
+      }
+      if (!item.resource.empty() && !resource(c, item.resource)) {
+        return fail(e, std::string("unknown ") + kindName + " resource: " +
+                           item.resource);
+      }
+    }
+    return true;
+  };
+  if (!validateAuxiliaryTransfers(c.conversions, "conversion") ||
+      !validateAuxiliaryTransfers(c.synchronizations, "synchronization")) {
+    return false;
   }
   return true;
 }
@@ -308,16 +348,18 @@ orbit::taskflow::serializeMemoryArchitecture(const StaticConfig &c) {
       entry["physical_channels"] = m.physicalChannels;
     if (m.contentionPenaltyPerExtraPort > 0)
       entry["contention_penalty_per_extra_port"] = m.contentionPenaltyPerExtraPort;
-    if (!m.spTags.empty()) {
+    if (!m.channelTags.empty()) {
       A tags;
-      for (const auto &tag : m.spTags)
+      for (const auto &tag : m.channelTags) {
         tags.push_back(tag);
-      entry["sp_tags"] = std::move(tags);
+      }
+      entry["channel_tags"] = std::move(tags);
     }
     if (!m.accessorLatencyCycles.empty()) {
       O lats;
-      for (const auto &kv : m.accessorLatencyCycles)
-        lats[kv.first] = kv.second;
+      for (const auto &entry : m.accessorLatencyCycles) {
+        lats[entry.first] = entry.second;
+      }
       entry["accessor_latency_cycles"] = std::move(lats);
     }
     memories.push_back(std::move(entry));
@@ -368,8 +410,9 @@ orbit::taskflow::serializeMemoryArchitecture(const StaticConfig &c) {
       entry["max_stride_bytes"] = l.maxStrideBytes;
     if (!l.staticResourceDemands.empty()) {
       O demands;
-      for (const auto &d : l.staticResourceDemands)
-        demands[d.first] = d.second;
+      for (const auto &demand : l.staticResourceDemands) {
+        demands[demand.first] = demand.second;
+      }
       entry["static_resource_demands"] = std::move(demands);
     }
     links.push_back(std::move(entry));
@@ -388,28 +431,38 @@ orbit::taskflow::serializeMemoryArchitecture(const StaticConfig &c) {
     root["array_rows"] = c.arrayRows;
   if (!c.conversions.empty()) {
     A convs;
-    for (const auto &l : c.conversions)
-      convs.push_back(O{{"id", l.id},
-                        {"source", l.source},
-                        {"target", l.target},
-                        {"resource", l.resource},
-                        {"latency_ms", l.latencyMs},
-                        {"bandwidth_bytes_per_ms", l.bandwidthBytesPerMs},
-                        {"source_layout", l.sourceLayout},
-                        {"target_layout", l.targetLayout},
-                        {"source_dtype", l.sourceDtype},
-                        {"target_dtype", l.targetDtype}});
+    for (const auto &transfer : c.conversions) {
+      O obj{{"id", transfer.id},
+            {"source", transfer.source},
+            {"target", transfer.target},
+            {"resource", transfer.resource},
+            {"latency_ms", transfer.latencyMs},
+            {"bandwidth_bytes_per_ms", transfer.bandwidthBytesPerMs},
+            {"source_layout", transfer.sourceLayout},
+            {"target_layout", transfer.targetLayout},
+            {"source_dtype", transfer.sourceDtype},
+            {"target_dtype", transfer.targetDtype}};
+      if (!transfer.domain.empty()) {
+        obj["domain"] = transfer.domain;
+      }
+      convs.push_back(std::move(obj));
+    }
     root["conversions"] = std::move(convs);
   }
   if (!c.synchronizations.empty()) {
     A syncs;
-    for (const auto &l : c.synchronizations)
-      syncs.push_back(O{{"id", l.id},
-                        {"source", l.source},
-                        {"target", l.target},
-                        {"resource", l.resource},
-                        {"latency_ms", l.latencyMs},
-                        {"bandwidth_bytes_per_ms", l.bandwidthBytesPerMs}});
+    for (const auto &transfer : c.synchronizations) {
+      O obj{{"id", transfer.id},
+            {"source", transfer.source},
+            {"target", transfer.target},
+            {"resource", transfer.resource},
+            {"latency_ms", transfer.latencyMs},
+            {"bandwidth_bytes_per_ms", transfer.bandwidthBytesPerMs}};
+      if (!transfer.domain.empty()) {
+        obj["domain"] = transfer.domain;
+      }
+      syncs.push_back(std::move(obj));
+    }
     root["synchronizations"] = std::move(syncs);
   }
   return root;
@@ -420,29 +473,35 @@ bool orbit::taskflow::parseMemoryArchitecture(const V &v, StaticConfig &c,
   auto o = v.getAsObject();
   if (!o)
     return fail(e, "expected target object");
-  if (auto nm = o->getString("name"))
-    c.name = nm->str();
+  if (auto name = o->getString("name")) {
+    c.name = name->str();
+  }
   if (const V *p = o->get("clock_freq_mhz")) {
-    if (auto n = p->getAsNumber())
-      c.clockFreqMHz = *n;
-    else
+    if (auto number = p->getAsNumber()) {
+      c.clockFreqMHz = *number;
+    } else {
       return fail(e, "clock_freq_mhz must be number");
+    }
   }
   if (const V *p = o->get("array_cols")) {
-    if (auto n = p->getAsInteger())
-      c.arrayCols = *n;
-    else
+    if (auto number = p->getAsInteger()) {
+      c.arrayCols = *number;
+    } else {
       return fail(e, "array_cols must be integer");
+    }
   }
   if (const V *p = o->get("array_rows")) {
-    if (auto n = p->getAsInteger())
-      c.arrayRows = *n;
-    else
+    if (auto number = p->getAsInteger()) {
+      c.arrayRows = *number;
+    } else {
       return fail(e, "array_rows must be integer");
+    }
   }
-  if (auto v = o->get("domains"))
-    if (!v->getAsArray())
+  if (auto domainsValue = o->get("domains")) {
+    if (!domainsValue->getAsArray()) {
       return fail(e, "domains must be array");
+    }
+  }
   if (auto ds = o->getArray("domains"))
     for (const auto &v : *ds) {
       auto x = v.getAsObject();
@@ -471,11 +530,11 @@ bool orbit::taskflow::parseMemoryArchitecture(const V &v, StaticConfig &c,
     auto x = v.getAsObject();
     if (!x || !textFields(*x, {"id", "kind", "device", "domain", "allocation_mode"}, e))
       return fail(e, "invalid resource");
-    auto n = x->getInteger("capacity");
-    if (!n)
+    auto capacity = x->getInteger("capacity");
+    if (!capacity)
       return fail(e, "resource capacity required");
     StaticResource r{string(*x, "id"), string(*x, "kind"), string(*x, "device"),
-                     *n, string(*x, "domain")};
+                     *capacity, string(*x, "domain")};
     if (auto mode = x->getString("allocation_mode"))
       r.allocationMode = mode->str();
     if (auto value = x->get("shared_resources")) {
@@ -483,10 +542,10 @@ bool orbit::taskflow::parseMemoryArchitecture(const V &v, StaticConfig &c,
       if (!shares)
         return fail(e, "shared_resources must be integer object");
       for (const auto &entry : *shares) {
-        auto n = entry.second.getAsInteger();
-        if (!n)
+        auto number = entry.second.getAsInteger();
+        if (!number)
           return fail(e, "invalid shared resource units");
-        r.sharedResources[entry.first.str()] = *n;
+        r.sharedResources[entry.first.str()] = *number;
       }
     }
     c.resources.push_back(std::move(r));
@@ -505,11 +564,11 @@ bool orbit::taskflow::parseMemoryArchitecture(const V &v, StaticConfig &c,
         return fail(e, "capacity_known must be boolean");
       m.capacityKnown = *value;
     }
-    auto n = x->getInteger("capacity_bytes");
+    auto capacity = x->getInteger("capacity_bytes");
     if (m.capacityKnown) {
-      if (!n)
+      if (!capacity)
         return fail(e, "known memory capacity required");
-      m.capacityBytes = *n;
+      m.capacityBytes = *capacity;
     } else {
       auto value = x->get("capacity_bytes");
       if (!value || !value->getAsNull())
@@ -559,8 +618,11 @@ bool orbit::taskflow::parseMemoryArchitecture(const V &v, StaticConfig &c,
     if (!readStrings(*x, "accessible_devices", m.accessibleDevices, e) ||
         !readStrings(*x, "accessible_resources", m.accessibleResources, e))
       return false;
-    if (x->get("sp_tags") && !readStrings(*x, "sp_tags", m.spTags, e))
+    if (x->get("channel_tags") && !readStrings(*x, "channel_tags", m.channelTags, e)) {
       return false;
+    } else if (x->get("sp_tags") && !readStrings(*x, "sp_tags", m.channelTags, e)) {
+      return false;
+    }
     c.memories.push_back(m);
   }
   for (const auto &v : *ls) {
@@ -573,114 +635,127 @@ bool orbit::taskflow::parseMemoryArchitecture(const V &v, StaticConfig &c,
                      "transfer_mode", "comm_mode"},
                     e))
       return fail(e, "invalid link");
-    StaticTransfer l;
-    l.id = string(*x, "id");
-    l.source = string(*x, "source");
-    l.target = string(*x, "target");
-    l.resource = string(*x, "resource");
-    l.domain = string(*x, "domain");
+    StaticTransfer link;
+    link.id = string(*x, "id");
+    link.source = string(*x, "source");
+    link.target = string(*x, "target");
+    link.resource = string(*x, "resource");
+    link.domain = string(*x, "domain");
     for (auto entry :
-         {std::make_pair("latency_ms", &l.latencyMs),
-          std::make_pair("bandwidth_bytes_per_ms", &l.bandwidthBytesPerMs)})
-      if (const V *p = x->get(entry.first)) {
-        auto n = p->getAsNumber();
-        if (!n)
+         {std::make_pair("latency_ms", &link.latencyMs),
+          std::make_pair("bandwidth_bytes_per_ms", &link.bandwidthBytesPerMs)}) {
+      if (const V *value = x->get(entry.first)) {
+        auto number = value->getAsNumber();
+        if (!number) {
           return fail(e, "invalid link cost");
-        *entry.second = *n;
+        }
+        *entry.second = *number;
       }
-    for (auto entry : {std::make_pair("min_bytes", &l.minBytes),
-                       std::make_pair("max_bytes", &l.maxBytes),
-                       std::make_pair("temporary_bytes", &l.temporaryBytes)})
-      if (const V *p = x->get(entry.first)) {
-        auto n = p->getAsInteger();
-        if (!n)
+    }
+    for (auto entry : {std::make_pair("min_bytes", &link.minBytes),
+                       std::make_pair("max_bytes", &link.maxBytes),
+                       std::make_pair("temporary_bytes", &link.temporaryBytes)}) {
+      if (const V *value = x->get(entry.first)) {
+        auto number = value->getAsInteger();
+        if (!number) {
           return fail(e, "invalid link byte constraint");
-        *entry.second = *n;
+        }
+        *entry.second = *number;
       }
-    l.sourceLayout = string(*x, "source_layout");
-    l.targetLayout = string(*x, "target_layout");
-    l.sourceDtype = string(*x, "source_dtype");
-    l.targetDtype = string(*x, "target_dtype");
-    l.memory = string(*x, "memory");
-    l.sourceDevice = string(*x, "source_device");
-    l.targetDevice = string(*x, "target_device");
+    }
+    link.sourceLayout = string(*x, "source_layout");
+    link.targetLayout = string(*x, "target_layout");
+    link.sourceDtype = string(*x, "source_dtype");
+    link.targetDtype = string(*x, "target_dtype");
+    link.memory = string(*x, "memory");
+    link.sourceDevice = string(*x, "source_device");
+    link.targetDevice = string(*x, "target_device");
     if (auto p = x->getObject("provenance"))
-      l.provenance = {string(*p, "kind"), string(*p, "source")};
+      link.provenance = {string(*p, "kind"), string(*p, "source")};
     if (auto mode = x->getString("transfer_mode"))
-      l.transferMode = mode->str();
+      link.transferMode = mode->str();
     if (auto cmode = x->getString("comm_mode"))
-      l.commMode = cmode->str();
+      link.commMode = cmode->str();
     if (const V *p = x->get("supports_in_flight_relayout")) {
-      auto b = p->getAsBoolean();
-      if (!b)
+      auto booleanValue = p->getAsBoolean();
+      if (!booleanValue)
         return fail(e, "supports_in_flight_relayout must be boolean");
-      l.supportsInFlightRelayout = *b;
+      link.supportsInFlightRelayout = *booleanValue;
     }
     for (auto entry :
-         {std::make_pair("max_fanout", &l.maxFanout),
-          std::make_pair("repeat_count_max", &l.repeatCountMax),
-          std::make_pair("ports_per_channel", &l.portsPerChannel)})
-      if (const V *p = x->get(entry.first)) {
-        auto val = p->getAsInteger();
-        if (!val || *val <= 0)
+         {std::make_pair("max_fanout", &link.maxFanout),
+          std::make_pair("repeat_count_max", &link.repeatCountMax),
+          std::make_pair("ports_per_channel", &link.portsPerChannel)}) {
+      if (const V *value = x->get(entry.first)) {
+        auto number = value->getAsInteger();
+        if (!number || *number <= 0) {
           return fail(e, std::string("invalid integer link field ") + entry.first);
-        *entry.second = *val;
+        }
+        *entry.second = *number;
       }
-    if (const V *p = x->get("initiation_interval_ms")) {
-      auto n = p->getAsNumber();
-      if (!n)
-        return fail(e, "invalid link initiation_interval_ms");
-      l.initiationIntervalMs = *n;
     }
-    for (auto entry : {std::make_pair("fifo_depth_bytes", &l.fifoDepthBytes),
-                       std::make_pair("max_dims", &l.maxDims),
-                       std::make_pair("max_stride_bytes", &l.maxStrideBytes)})
-      if (const V *p = x->get(entry.first)) {
-        auto n = p->getAsInteger();
-        if (!n)
+    if (const V *p = x->get("initiation_interval_ms")) {
+      auto number = p->getAsNumber();
+      if (!number)
+        return fail(e, "invalid link initiation_interval_ms");
+      link.initiationIntervalMs = *number;
+    }
+    for (auto entry : {std::make_pair("fifo_depth_bytes", &link.fifoDepthBytes),
+                       std::make_pair("max_dims", &link.maxDims),
+                       std::make_pair("max_stride_bytes", &link.maxStrideBytes)}) {
+      if (const V *value = x->get(entry.first)) {
+        auto number = value->getAsInteger();
+        if (!number) {
           return fail(e, "invalid link streaming/dma constraint");
-        *entry.second = *n;
+        }
+        *entry.second = *number;
       }
+    }
     if (auto value = x->get("static_resource_demands")) {
       auto demands = value->getAsObject();
       if (!demands)
         return fail(e, "static_resource_demands must be integer object");
       for (const auto &entry : *demands) {
-        auto n = entry.second.getAsInteger();
-        if (!n)
+        auto number = entry.second.getAsInteger();
+        if (!number)
           return fail(e, "invalid link static resource units");
-        l.staticResourceDemands[entry.first.str()] = *n;
+        link.staticResourceDemands[entry.first.str()] = *number;
       }
     }
-    c.links.push_back(l);
+    c.links.push_back(std::move(link));
   }
   auto parseOptionalTransfers = [&](const char *key,
                                     std::vector<StaticTransfer> &dst) -> bool {
-    const V *vArr = o->get(key);
-    if (!vArr)
+    const V *transfersValue = o->get(key);
+    if (!transfersValue) {
       return true;
-    const A *arr = vArr->getAsArray();
-    if (!arr)
+    }
+    const A *transfers = transfersValue->getAsArray();
+    if (!transfers) {
       return fail(e, std::string(key) + " must be array");
-    for (const auto &item : *arr) {
-      auto x = item.getAsObject();
-      if (!x)
+    }
+    for (const auto &item : *transfers) {
+      auto object = item.getAsObject();
+      if (!object) {
         return fail(e, std::string("invalid entry in ") + key);
-      StaticTransfer t;
-      t.id = string(*x, "id");
-      t.source = string(*x, "source");
-      t.target = string(*x, "target");
-      t.resource = string(*x, "resource");
-      t.domain = string(*x, "domain");
-      if (auto n = x->getNumber("latency_ms"))
-        t.latencyMs = *n;
-      if (auto n = x->getNumber("bandwidth_bytes_per_ms"))
-        t.bandwidthBytesPerMs = *n;
-      t.sourceLayout = string(*x, "source_layout");
-      t.targetLayout = string(*x, "target_layout");
-      t.sourceDtype = string(*x, "source_dtype");
-      t.targetDtype = string(*x, "target_dtype");
-      dst.push_back(std::move(t));
+      }
+      StaticTransfer transfer;
+      transfer.id = string(*object, "id");
+      transfer.source = string(*object, "source");
+      transfer.target = string(*object, "target");
+      transfer.resource = string(*object, "resource");
+      transfer.domain = string(*object, "domain");
+      if (auto number = object->getNumber("latency_ms")) {
+        transfer.latencyMs = *number;
+      }
+      if (auto number = object->getNumber("bandwidth_bytes_per_ms")) {
+        transfer.bandwidthBytesPerMs = *number;
+      }
+      transfer.sourceLayout = string(*object, "source_layout");
+      transfer.targetLayout = string(*object, "target_layout");
+      transfer.sourceDtype = string(*object, "source_dtype");
+      transfer.targetDtype = string(*object, "target_dtype");
+      dst.push_back(std::move(transfer));
     }
     return true;
   };

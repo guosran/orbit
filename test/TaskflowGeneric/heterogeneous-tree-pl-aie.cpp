@@ -1,6 +1,7 @@
 #include "Taskflow/HeterogeneousMapping.h"
 #include "Taskflow/ProgramTargetBinding.h"
 #include "Taskflow/StaticMapping.h"
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <iostream>
@@ -224,6 +225,80 @@ int main() {
                                              err));
   assert(err.find("spatial_static budget exceeded on pl.uram") !=
          std::string::npos);
+
+  // Test 5: PR 1 schema fields and cascade self-links survive JSON round-trip.
+  StaticConfig schemaArchitecture = parsed;
+  schemaArchitecture.clockFreqMHz = 1200.0;
+  schemaArchitecture.arrayCols = 38;
+  schemaArchitecture.arrayRows = 8;
+  auto aieMemory = std::find_if(schemaArchitecture.memories.begin(),
+                                schemaArchitecture.memories.end(),
+                                [](const StaticMemory &memory) {
+                                  return memory.id == "aie.l1_sram";
+                                });
+  assert(aieMemory != schemaArchitecture.memories.end());
+  aieMemory->numBanks = 4;
+  aieMemory->channelTags = {"aie-channel-0", "aie-channel-1"};
+  StaticTransfer cascadeLink;
+  cascadeLink.id = "aie_cascade_self";
+  cascadeLink.source = "aie.l1_sram";
+  cascadeLink.target = "aie.l1_sram";
+  cascadeLink.resource = "aie.cascade_link";
+  cascadeLink.domain = "aie.array";
+  cascadeLink.commMode = "cascade";
+  schemaArchitecture.links.push_back(cascadeLink);
+  StaticTransfer conversion;
+  conversion.id = "aie_conversion";
+  conversion.domain = "aie.array";
+  schemaArchitecture.conversions.push_back(conversion);
+  StaticTransfer synchronization;
+  synchronization.id = "aie_synchronization";
+  synchronization.domain = "aie.array";
+  schemaArchitecture.synchronizations.push_back(synchronization);
+  StaticConfig schemaRoundTrip;
+  assert(parseMemoryArchitecture(serializeMemoryArchitecture(schemaArchitecture),
+                                 schemaRoundTrip, err));
+  assert(schemaRoundTrip.clockFreqMHz == 1200.0);
+  assert(schemaRoundTrip.arrayCols == 38 && schemaRoundTrip.arrayRows == 8);
+  auto roundTripMemory = std::find_if(
+      schemaRoundTrip.memories.begin(), schemaRoundTrip.memories.end(),
+      [](const StaticMemory &memory) { return memory.id == "aie.l1_sram"; });
+  assert(roundTripMemory != schemaRoundTrip.memories.end());
+  assert(roundTripMemory->numBanks == 4);
+  assert(roundTripMemory->channelTags.size() == 2);
+  auto roundTripCascade = programLink(schemaRoundTrip, "aie_cascade_self");
+  assert(roundTripCascade && roundTripCascade->commMode == "cascade");
+  assert(roundTripCascade->source == "aie.l1_sram" &&
+         roundTripCascade->target == "aie.l1_sram");
+  assert(schemaRoundTrip.conversions.size() == 1 &&
+         schemaRoundTrip.conversions[0].domain == "aie.array");
+  assert(schemaRoundTrip.synchronizations.size() == 1 &&
+         schemaRoundTrip.synchronizations[0].domain == "aie.array");
+
+  // Test 6: reject uncalibrated paths, mismatched explicit links, and
+  // per-task compute demands above the resource capacity.
+  HeterogeneousDomainMappingChoice uncalibrated = unfused;
+  StaticConfig uncalibratedArchitecture = parsed;
+  auto uncalibratedLink = std::find_if(
+      uncalibratedArchitecture.links.begin(), uncalibratedArchitecture.links.end(),
+      [](const StaticTransfer &link) {
+        return link.id == "ddr_to_aie_fixed_dma";
+      });
+  assert(uncalibratedLink != uncalibratedArchitecture.links.end());
+  uncalibratedLink->bandwidthBytesPerMs = 0;
+  HeterogeneousDomainMappingResult invalidResult;
+  assert(!evaluateHeterogeneousDomainMapping(uncalibratedArchitecture,
+                                              uncalibrated, invalidResult, err));
+
+  HeterogeneousDomainMappingChoice mismatchedLink = unfused;
+  mismatchedLink.edges[0].linkId = "aie_to_ddr_wb";
+  assert(!evaluateHeterogeneousDomainMapping(parsed, mismatchedLink,
+                                              invalidResult, err));
+
+  HeterogeneousDomainMappingChoice excessComputeDemand = unfused;
+  excessComputeDemand.tasks[1].staticResourceDemands["aie.core32"] = 33;
+  assert(!evaluateHeterogeneousDomainMapping(parsed, excessComputeDemand,
+                                              invalidResult, err));
 
   std::cout << "heterogeneous-tree-pl-aie PASS: unfused="
             << unfusedRes.makespanMs

@@ -180,8 +180,9 @@ bool searchOptimalNPU1Schedule(const TaskflowMatmulOp &op,
     for (bool bPacked5D : {false, true}) {
       for (bool dualPort : {false, true}) {
         evaluated++;
-        if (dualPort && (nRows < 2 || nCols < 2 || (nRows % 2 != 0) || (nCols % 2 != 0)))
+        if (dualPort && (nRows < 2 || nCols < 4 || (nRows % 2 != 0) || (nCols % 2 != 0))) {
           continue;
+        }
         if (!bPacked5D && dualPort)
           continue;
 
@@ -215,7 +216,7 @@ bool searchOptimalNPU1Schedule(const TaskflowMatmulOp &op,
         double tileEff = (static_cast<double>(tc.m) / 64.0) * 0.25 +
                          (static_cast<double>(tc.k) / 64.0) * 0.40 +
                          (static_cast<double>(tc.n) / 64.0) * 0.35;
-        double effTflops = 1.65 * (0.28 + 0.72 * tileEff);
+        double effTflops = peakTflops * (0.28 + 0.72 * tileEff);
         double computeMs = (flops / (effTflops * 1e12)) * 1e3;
 
         // ShimDMA bandwidth: 1+1 channels ~ 22 GB/s, 2+2 channels ~ 44 GB/s;
@@ -277,19 +278,31 @@ bool emitNPU1AieMlir(const TaskflowMatmulOp &op,
   const int64_t m = plan.m, k = plan.k, n = plan.n;
   const int64_t nRows = plan.nRows, nCols = plan.nCols;
   const int64_t r = 4, s = 8, t = 4; // AIE2 bf16 intrinsic micro-tile
+  if (M <= 0 || K <= 0 || N <= 0 || m <= 0 || k <= 0 || n <= 0 ||
+      nRows <= 0 || nCols <= 0) {
+    error = "NPU1 codegen requires strictly positive matrix, tile, and array dimensions";
+    return false;
+  }
+  if (M % (m * nRows) != 0 || K % k != 0 || N % (n * nCols) != 0 ||
+      m % r != 0 || k % s != 0 || n % t != 0) {
+    error = "NPU1 codegen matrix/tile dimensions are not divisible by array/microtile extents";
+    return false;
+  }
+  if (plan.dualPortShim && (nRows < 2 || nCols < 4 || (nRows % 2 != 0) || (nCols % 2 != 0))) {
+    error = "NPU1 dual-port ShimDMA requires even nRows >= 2 and even nCols >= 4";
+    return false;
+  }
   const int64_t M_blocks = M / (m * nRows);
   const int64_t K_div_k = K / k;
   const int64_t N_blocks = N / (n * nCols);
   const int64_t m_block = m * nRows;
   const int64_t n_block = n * nCols;
-  const int64_t half_m_block = m * 2;
-  const int64_t half_n_block = n * 2;
   const int64_t tilesPerCore = M_blocks * N_blocks;
   const std::string inTy = op.inType;
   const std::string outTy = op.outType;
-  if (inTy != "bf16") {
-    error = "NPU1 codegen currently only supports bf16 input microkernels (got '" +
-            inTy + "')";
+  if (inTy != "bf16" || (outTy != "bf16" && outTy != "f32")) {
+    error = "NPU1 codegen only supports bf16 -> {bf16, f32} (got '" + inTy +
+            "' -> '" + outTy + "')";
     return false;
   }
   const std::string mmSym = (outTy == "bf16") ? "matmul_bf16_bf16" : "matmul_bf16_f32";
@@ -376,9 +389,15 @@ bool emitNPU1AieMlir(const TaskflowMatmulOp &op,
          << ", {%mem_tile_" << col << "_1 dimensionsFromStream " << cDims.str()
          << "}, 2 : i32) : !aie.objectfifo<memref<" << m << "x" << n << "x" << outTy << ">>\n";
     }
-    os << "    aie.objectfifo.link [@memC_0_" << col << ", @memC_1_" << col << ", @memC_2_" << col
-       << ", @memC_3_" << col << "] -> [@outC_" << col << "]([0, " << (m * n) << ", "
-       << (2 * m * n) << ", " << (3 * m * n) << "] [])\n";
+    os << "    aie.objectfifo.link [";
+    for (int64_t row = 0; row < nRows; ++row) {
+      os << (row ? ", " : "") << "@memC_" << row << "_" << col;
+    }
+    os << "] -> [@outC_" << col << "]([";
+    for (int64_t row = 0; row < nRows; ++row) {
+      os << (row ? ", " : "") << (row * m * n);
+    }
+    os << "] [])\n";
   }
 
   // 3. External kernel declarations & 16 AIE2 cores

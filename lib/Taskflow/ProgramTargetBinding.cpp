@@ -165,17 +165,20 @@ bool orbit::taskflow::checkStaticSpatialBudget(
     if (!programResourceDemands(c, base, expanded, error))
       return false;
     for (const auto &entry : expanded) {
-      auto r = programResource(c, entry.first);
-      if (!r || r->allocationMode != "spatial_static")
+      auto resource = programResource(c, entry.first);
+      if (!resource || resource->allocationMode != "spatial_static") {
         continue;
+      }
       int64_t &sum = usedSpatial[entry.first];
-      if (entry.second > INT64_MAX - sum)
+      if (entry.second > INT64_MAX - sum) {
         return fail(error, "spatial_static budget overflow on " + entry.first);
+      }
       sum += entry.second;
-      if (sum > r->capacity)
+      if (sum > resource->capacity) {
         return fail(error, "spatial_static budget exceeded on " + entry.first +
                                " (" + std::to_string(sum) + " > " +
-                               std::to_string(r->capacity) + ")");
+                               std::to_string(resource->capacity) + ")");
+      }
     }
   }
   return true;
@@ -200,10 +203,19 @@ bool orbit::taskflow::checkLinkDmaCapability(const StaticTransfer &link,
   return true;
 }
 
-double orbit::taskflow::estimateLinkTransferMs(const StaticTransfer &link,
-                                               int64_t payloadBytes,
-                                               int64_t streamTiles) {
-  double bwMs = (link.bandwidthBytesPerMs > 0.0 && payloadBytes > 0)
+bool orbit::taskflow::tryEstimateLinkTransferMs(const StaticTransfer &link,
+                                                int64_t payloadBytes,
+                                                int64_t streamTiles,
+                                                double &outMs,
+                                                std::string &error) {
+  if (payloadBytes < 0 || streamTiles <= 0) {
+    return fail(error, "invalid payloadBytes or streamTiles on link " + link.id);
+  }
+  if (payloadBytes > 0 && link.bandwidthBytesPerMs <= 0.0) {
+    return fail(error, "uncalibrated bandwidth on link " + link.id +
+                           " for non-zero payload");
+  }
+  double bwMs = (payloadBytes > 0)
                     ? (static_cast<double>(payloadBytes) /
                        link.bandwidthBytesPerMs)
                     : 0.0;
@@ -212,7 +224,21 @@ double orbit::taskflow::estimateLinkTransferMs(const StaticTransfer &link,
                         ? static_cast<double>(streamTiles - 1) *
                               link.initiationIntervalMs
                         : bwMs;
-    return link.latencyMs + std::max(pipeMs, bwMs);
+    outMs = link.latencyMs + std::max(pipeMs, bwMs);
+    return true;
   }
-  return link.latencyMs + bwMs;
+  outMs = link.latencyMs + bwMs;
+  return true;
+}
+
+double orbit::taskflow::estimateLinkTransferMs(const StaticTransfer &link,
+                                               int64_t payloadBytes,
+                                               int64_t streamTiles) {
+  double outMs = 0.0;
+  std::string ignored;
+  if (tryEstimateLinkTransferMs(link, payloadBytes, streamTiles, outMs,
+                                ignored)) {
+    return outMs;
+  }
+  return link.latencyMs;
 }

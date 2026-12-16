@@ -47,6 +47,11 @@ bool checkLinkDmaCapability(const StaticTransfer &link, int64_t dims,
                             std::string &error);
 // Estimate link transfer duration in milliseconds, accounting for Materialized
 // (store-and-forward) vs. Streaming (pipelined II + fill latency) semantics.
+// Estimate transfer time (ms) on a link, supporting both materialized and
+// streaming modes. Returns false if payloadBytes > 0 on an uncalibrated link.
+bool tryEstimateLinkTransferMs(const StaticTransfer &link, int64_t payloadBytes,
+                               int64_t streamTiles, double &outMs,
+                               std::string &error);
 double estimateLinkTransferMs(const StaticTransfer &link, int64_t payloadBytes,
                               int64_t streamTiles = 1);
 } // namespace orbit::taskflow

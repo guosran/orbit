@@ -1,6 +1,7 @@
 #include "Taskflow/LayoutEngine.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -8,6 +9,7 @@
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <set>
 #include <sstream>
@@ -328,6 +330,13 @@ bool TargetLayoutSpec::fromJsonFile(const std::string &path,
   }
   std::string text((std::istreambuf_iterator<char>(ifs)),
                    std::istreambuf_iterator<char>());
+  size_t firstNonWs = text.find_first_not_of(" \t\r\n");
+  size_t lastNonWs = text.find_last_not_of(" \t\r\n");
+  if (firstNonWs == std::string::npos || text[firstNonWs] != '{' ||
+      text[lastNonWs] != '}') {
+    error = "Malformed target architecture JSON (expected JSON object): " + path;
+    return false;
+  }
 
   auto findNum = [&](const std::string &key, double &val) -> bool {
     std::string pat = "\"" + key + "\"";
@@ -373,10 +382,14 @@ bool TargetLayoutSpec::fromJsonFile(const std::string &path,
     out.name = path;
 
   double cols = 0, rows = 0;
-  if (findNum("array_cols", cols) && cols > 0)
-    out.columns = static_cast<uint32_t>(cols);
-  if (findNum("array_rows", rows) && rows > 0)
-    out.coreRows = static_cast<uint32_t>(rows);
+  if (!findNum("array_cols", cols) || cols <= 0 ||
+      !findNum("array_rows", rows) || rows <= 0) {
+    error = "Target architecture JSON missing positive array_cols/array_rows: " +
+            path;
+    return false;
+  }
+  out.columns = static_cast<uint32_t>(cols);
+  out.coreRows = static_cast<uint32_t>(rows);
   out.memTileRows = (out.columns >= 16) ? 2u : 1u;
   out.totalRows = 1u + out.memTileRows + out.coreRows;
   out.shimNocColumns.clear();
@@ -500,7 +513,7 @@ DmaBdCheckResult checkDmaWalkHardware(const AccessPatternWalk &physicalWalk,
 
   // Convert folded walk into 32-bit word dimensions:
   // Innermost contiguous axis (stride == 1) packs elements into 32-bit words.
-  const size_t dims = folded.sizes.size();
+  size_t dims = folded.sizes.size();
   std::vector<uint64_t> wordSizes(dims, 0);
   std::vector<uint64_t> wordStrides(dims, 0);
 
@@ -552,12 +565,19 @@ DmaBdCheckResult checkDmaWalkHardware(const AccessPatternWalk &physicalWalk,
       }
     }
     // If innermost is contiguous elements, convert to words so d0_stride == 1.
-    if (folded.strides.back() == 1 && wordsPerElem > 1) {
-      if (!safeMulU64(wordSizes.back(), wordsPerElem, wordSizes.back())) {
-        res.failureReason = "word extent overflows uint64_t";
-        return res;
+    // Otherwise for strided multi-word elements, append an explicit inner word dim.
+    if (wordsPerElem > 1) {
+      if (folded.strides.back() == 1) {
+        if (!safeMulU64(wordSizes.back(), wordsPerElem, wordSizes.back())) {
+          res.failureReason = "word extent overflows uint64_t";
+          return res;
+        }
+        wordStrides.back() = 1;
+      } else {
+        wordSizes.push_back(wordsPerElem);
+        wordStrides.push_back(1);
+        dims = wordSizes.size();
       }
-      wordStrides.back() = 1;
     }
   }
 
@@ -1235,18 +1255,32 @@ bool CompiledLayoutTransform::execute(const void *source, size_t sourceCapacity,
         return false;
     }
 
+    std::atomic<bool> failed{false};
+    std::mutex errMu;
+    std::string firstErr;
     auto runLinearChunk = [&](uint64_t begin, uint64_t end) {
       std::vector<uint64_t> coords;
       std::string localErr;
       for (uint64_t off = begin; off < end; ++off) {
+        if (failed.load(std::memory_order_relaxed)) {
+          return;
+        }
         uint64_t target = 0;
+        bool ok = false;
         if (fastBothLinear) {
           uint64_t logicalFlat = 0;
-          srcLayout_.linearLayout()->applyFlat(off, logicalFlat, localErr);
-          dstInv.applyFlat(logicalFlat, target, localErr);
+          ok = srcLayout_.linearLayout()->applyFlat(off, logicalFlat, localErr) &&
+               dstInv.applyFlat(logicalFlat, target, localErr);
         } else {
-          srcLayout_.physicalToLogical(off, coords, localErr);
-          dstLayout_.logicalToPhysical(coords, target, localErr);
+          ok = srcLayout_.physicalToLogical(off, coords, localErr) &&
+               dstLayout_.logicalToPhysical(coords, target, localErr);
+        }
+        if (!ok) {
+          if (!failed.exchange(true, std::memory_order_acq_rel)) {
+            std::lock_guard<std::mutex> lock(errMu);
+            firstErr = localErr.empty() ? "layout coordinate mapping failed" : localErr;
+          }
+          return;
         }
         std::memcpy(dstBytes + static_cast<size_t>(target) * eb,
                     srcBytes + static_cast<size_t>(off) * eb, eb);
@@ -1267,8 +1301,13 @@ bool CompiledLayoutTransform::execute(const void *source, size_t sourceCapacity,
         pool.emplace_back(runLinearChunk, cur, end);
         cur = end;
       }
-      for (auto &th : pool)
+      for (auto &th : pool) {
         th.join();
+      }
+    }
+    if (failed.load(std::memory_order_acquire)) {
+      error = firstErr;
+      return false;
     }
   }
 

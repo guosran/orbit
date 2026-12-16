@@ -180,6 +180,18 @@ bool orbit::taskflow::emitVEK280Project(
 
   int archCols = (target.arrayCols > 0) ? int(target.arrayCols) : 38;
   int archRows = (target.arrayRows > 0) ? int(target.arrayRows) : 8;
+  for (const auto &d : target.domains) {
+    if (d.kind == "spatial_array") {
+      if (auto it = d.coordinates.find("cols");
+          it != d.coordinates.end() && it->second > 0) {
+        archCols = int(it->second);
+      }
+      if (auto it = d.coordinates.find("rows");
+          it != d.coordinates.end() && it->second > 0) {
+        archRows = int(it->second);
+      }
+    }
+  }
   int archMaxCores = archCols * archRows;
   int archMaxInPlios = 56;
   for (const auto &r : target.resources) {
@@ -523,8 +535,8 @@ bool orbit::taskflow::emitVEK280Project(
       if ((m.kind.find("ddr") != std::string::npos ||
            m.kind.find("hbm") != std::string::npos ||
            m.id.find("ddr") != std::string::npos) &&
-          !m.spTags.empty()) {
-        ddrSpTags = m.spTags;
+          !m.channelTags.empty()) {
+        ddrSpTags = m.channelTags;
         break;
       }
     }
@@ -548,7 +560,8 @@ bool orbit::taskflow::emitVEK280Project(
       ss << "sp=out_eng_" << gid << ".ddr_c:" << pickSpTag(spPortCursor++) << "\n";
       ss << "sp=out_eng_" << gid << ".telemetry_out:" << pickSpTag(spPortCursor++) << "\n\n";
 
-      int wgtLanes = std::max(1, t.nLanes / std::max(1, t.fanout));
+      int effFanout = std::max(1, t.fanout);
+      int wgtLanes = std::max(1, (t.nLanes + effFanout - 1) / effFanout);
       for (int mg = 0; mg < t.pmGroups; ++mg) {
         std::string mpfx = (t.pmGroups == 1) ? "" : ("m" + std::to_string(mg) + "_");
         for (int s = 0; s < t.kStages; ++s) {

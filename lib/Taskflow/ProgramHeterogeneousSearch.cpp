@@ -762,9 +762,15 @@ HeterogeneousDomainSearchResult orbit::taskflow::searchHeterogeneousDomainMappin
     }
   };
 
+  size_t dfsNodesVisited = 0;
   std::function<void(size_t)> dfsTasks = [&](size_t i) {
-    if (hitBudget)
+    if (hitBudget) {
       return;
+    }
+    if ((++dfsNodesVisited & 1023u) == 0u && timedOut()) {
+      hitBudget = true;
+      return;
+    }
     if (i == n) {
       dfsEdges(0);
       return;
@@ -1025,6 +1031,11 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
         int64_t baseN = aieAuto->getInteger("base_n_tile").value_or(32);
         int64_t maxRows = aieAuto->getInteger("max_rows").value_or(archArrayRows);
         int64_t maxCols = aieAuto->getInteger("max_cols").value_or(archArrayCols);
+        if (M <= 0 || K <= 0 || N <= 0 || baseM <= 0 || baseK <= 0 ||
+            baseN <= 0 || maxRows <= 0 || maxCols <= 0) {
+          return fail(error, "aie_2d_auto GEMM dimensions/tiles must be positive on task " +
+                                 tid->str());
+        }
         double coreGflops =
             aieAuto->getNumber("core_sustained_gflops")
                 .value_or(archClockMHz * 0.128);

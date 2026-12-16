@@ -244,23 +244,25 @@ bool orbit::taskflow::lowerProgramGraphToAIR(
     c.memory = m->id;
     c.col = d->coordinates.at("column");
     c.row = d->coordinates.at("row");
-    // Derive spatial array bounds from the target domains instead of hardcoding NPU2.
+    // Derive spatial array bounds exclusively from explicit spatial_array
+    // domain metadata (defaulting to 8x4 when omitted), never from tile coords.
     int64_t maxCols = 8, maxComputeRows = 4;
     for (const auto &dom : g.domains) {
       if (dom.kind == "spatial_array") {
-        if (auto it = dom.coordinates.find("cols"); it != dom.coordinates.end() && it->second > 0)
+        if (auto it = dom.coordinates.find("cols");
+            it != dom.coordinates.end() && it->second > 0) {
           maxCols = it->second;
-        if (auto it = dom.coordinates.find("rows"); it != dom.coordinates.end() && it->second > 0)
+        }
+        if (auto it = dom.coordinates.find("rows");
+            it != dom.coordinates.end() && it->second > 0) {
           maxComputeRows = it->second;
-      } else {
-        if (auto it = dom.coordinates.find("column"); it != dom.coordinates.end() && it->second + 1 > maxCols)
-          maxCols = it->second + 1;
-        if (auto it = dom.coordinates.find("row"); it != dom.coordinates.end() && it->second - 1 > maxComputeRows)
-          maxComputeRows = it->second - 1;
+        }
       }
     }
-    if (c.col < 0 || c.col >= maxCols || c.row < 2 || c.row >= 2 + maxComputeRows)
+    if (c.col < 0 || c.col >= maxCols || c.row < 2 ||
+        c.row >= 2 + maxComputeRows) {
       return fail(e, "physical coordinates outside target device geometry");
+    }
     if (a.bytes < 1 || c.bytes > INT64_MAX - a.bytes)
       return fail(e, "static allocation bytes overflow");
     c.bytes += a.bytes;

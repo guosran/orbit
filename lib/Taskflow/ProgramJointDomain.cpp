@@ -177,9 +177,9 @@ bool sourceVariant(const GenericAnalysis &a, ProgramJointDomain &d,
     versionCopy[g.copies[i].version] = i;
   auto hostCompute =
       std::find_if(d.target.resources.begin(), d.target.resources.end(),
-                   [&](const auto &r) {
-                     return r.kind == "compute" &&
-                            memoryAccessible(d.target, d.hostMemory, r.id);
+                   [&](const auto &resource) {
+                     return resource.kind == "compute" &&
+                            memoryAccessible(d.target, d.hostMemory, resource.id);
                    });
   if (hostCompute == d.target.resources.end())
     return fail(e, "source reference graph requires a host-accessible "

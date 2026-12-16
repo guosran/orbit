@@ -102,8 +102,9 @@ struct HeterogeneousDomainMappingChoice {
   std::vector<size_t> cuts;
   bool chainStreamingRegions = true;
   // Per-region host launch/sync overhead (e.g. XRT submit/wait) charged once
-  // per distinct non-host execution region.
-  std::string hostDomain = "ps.arm";
+  // per distinct non-host execution region. Empty resolves from target domain
+  // with kind == "host".
+  std::string hostDomain;
   double submissionLatencyMs = 0.0;
 };
 
