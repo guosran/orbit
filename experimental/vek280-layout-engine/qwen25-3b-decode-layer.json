@@ -1,0 +1,188 @@
+{
+  "host_domain": "ps.arm",
+  "submission_latency_ms": 0.223,
+  "tasks": [
+    {
+      "id": "rmsnorm1",
+      "candidates": [
+        {
+          "candidate_id": "rmsnorm1_arm_neon",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 0.032
+        }
+      ]
+    },
+    {
+      "id": "qkv_proj",
+      "candidates": [
+        {
+          "candidate_id": "qkv_arm_neon",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 3.4
+        },
+        {
+          "candidate_id": "qkv_aie_32core",
+          "domain": "aie.array",
+          "resource": "aie_ml_32core",
+          "memory": "aie_ml_l1",
+          "compute_ms": 0.195
+        }
+      ]
+    },
+    {
+      "id": "rope_gqa_attn",
+      "candidates": [
+        {
+          "candidate_id": "attn_arm_neon",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 0.21
+        }
+      ]
+    },
+    {
+      "id": "o_proj",
+      "candidates": [
+        {
+          "candidate_id": "o_arm_neon",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 2.75
+        },
+        {
+          "candidate_id": "o_aie_32core",
+          "domain": "aie.array",
+          "resource": "aie_ml_32core",
+          "memory": "aie_ml_l1",
+          "compute_ms": 0.122
+        }
+      ]
+    },
+    {
+      "id": "rmsnorm2",
+      "candidates": [
+        {
+          "candidate_id": "rmsnorm2_arm_neon",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 0.032
+        }
+      ]
+    },
+    {
+      "id": "gate_up_proj",
+      "candidates": [
+        {
+          "candidate_id": "gate_up_arm_neon",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 14.8
+        },
+        {
+          "candidate_id": "gate_up_aie_32core",
+          "domain": "aie.array",
+          "resource": "aie_ml_32core",
+          "memory": "aie_ml_l1",
+          "compute_ms": 1.13
+        }
+      ]
+    },
+    {
+      "id": "swiglu",
+      "candidates": [
+        {
+          "candidate_id": "swiglu_arm_neon",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 0.095
+        }
+      ]
+    },
+    {
+      "id": "down_proj",
+      "candidates": [
+        {
+          "candidate_id": "down_arm_neon",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 7.6
+        },
+        {
+          "candidate_id": "down_aie_32core",
+          "domain": "aie.array",
+          "resource": "aie_ml_32core",
+          "memory": "aie_ml_l1",
+          "compute_ms": 0.577
+        }
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "producer": "rmsnorm1",
+      "consumer": "qkv_proj",
+      "payload_bytes": 4096,
+      "dims": 2,
+      "max_stride_bytes": 4096,
+      "stream_tiles": 8
+    },
+    {
+      "producer": "qkv_proj",
+      "consumer": "rope_gqa_attn",
+      "payload_bytes": 5120,
+      "dims": 2,
+      "max_stride_bytes": 5120,
+      "stream_tiles": 8
+    },
+    {
+      "producer": "rope_gqa_attn",
+      "consumer": "o_proj",
+      "payload_bytes": 4096,
+      "dims": 2,
+      "max_stride_bytes": 4096,
+      "stream_tiles": 8
+    },
+    {
+      "producer": "o_proj",
+      "consumer": "rmsnorm2",
+      "payload_bytes": 4096,
+      "dims": 2,
+      "max_stride_bytes": 4096,
+      "stream_tiles": 8
+    },
+    {
+      "producer": "rmsnorm2",
+      "consumer": "gate_up_proj",
+      "payload_bytes": 4096,
+      "dims": 2,
+      "max_stride_bytes": 4096,
+      "stream_tiles": 8
+    },
+    {
+      "producer": "gate_up_proj",
+      "consumer": "swiglu",
+      "payload_bytes": 44032,
+      "dims": 2,
+      "max_stride_bytes": 44032,
+      "stream_tiles": 16
+    },
+    {
+      "producer": "swiglu",
+      "consumer": "down_proj",
+      "payload_bytes": 22016,
+      "dims": 2,
+      "max_stride_bytes": 22016,
+      "stream_tiles": 16
+    }
+  ]
+}
