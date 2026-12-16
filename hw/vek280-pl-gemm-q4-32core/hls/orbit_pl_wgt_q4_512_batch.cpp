@@ -16,12 +16,15 @@ using beat512_t = ap_uint<AXI_W>;
 using beat128_t = ap_uint<PLIO_W>;
 using plio_pkt_t = ap_axiu<PLIO_W, 0, 0, 0>;
 
+// 64-byte aligned (8 x uint64_t = 512 bits) so gmem_cmd reads 1 descriptor/cycle at II=1!
 struct WgtCmdDesc {
   uint64_t beat512_offset[4]; // per-port starting offset in ddr_q4_0..3
   uint32_t m_tiles;
   uint32_t n_blocks;
   uint32_t k_steps;
-  uint32_t reserved;
+  uint32_t reserved0;
+  uint64_t reserved1;
+  uint64_t reserved2;
 };
 
 static ap_uint<16> dequant_int4_bf16(ap_int<4> q, ap_uint<16> scale) {
@@ -69,22 +72,42 @@ static beat128_t dequant_8_bf16(ap_uint<32> q8_bits, ap_uint<16> scale) {
   return out;
 }
 
+static void wgt_cmd_broadcaster(
+    const WgtCmdDesc *cmd_queue,
+    hls::stream<WgtCmdDesc> &c0,
+    hls::stream<WgtCmdDesc> &c1,
+    hls::stream<WgtCmdDesc> &c2,
+    hls::stream<WgtCmdDesc> &c3,
+    uint32_t num_cmds) {
+#pragma HLS INLINE off
+  for (uint32_t cid = 0; cid < num_cmds; ++cid) {
+#pragma HLS PIPELINE II=1
+    WgtCmdDesc cmd = cmd_queue[cid];
+    c0.write(cmd);
+    c1.write(cmd);
+    c2.write(cmd);
+    c3.write(cmd);
+  }
+}
+
 template <int PORT_ID>
 static void ddr_q4_batch_reader(
     const beat512_t *ddr_q4,
-    const WgtCmdDesc *cmd_queue,
+    hls::stream<WgtCmdDesc> &cmd_fifo,
     hls::stream<beat512_t> &q4_fifo,
     uint32_t num_cmds) {
 #pragma HLS INLINE off
   for (uint32_t cid = 0; cid < num_cmds; ++cid) {
-    WgtCmdDesc cmd = cmd_queue[cid];
-    const uint64_t base = cmd.beat512_offset[PORT_ID];
+#pragma HLS LOOP_FLATTEN off
+    WgtCmdDesc cmd = cmd_fifo.read();
+    const beat512_t *base_ptr = ddr_q4 + cmd.beat512_offset[PORT_ID];
     const uint64_t beats_per_m =
         uint64_t(cmd.n_blocks) * uint64_t(cmd.k_steps) * TILE_Q4_BEATS;
     for (uint32_t m_blk = 0; m_blk < cmd.m_tiles; ++m_blk) {
+#pragma HLS LOOP_FLATTEN off
       for (uint64_t i = 0; i < beats_per_m; ++i) {
 #pragma HLS PIPELINE II=1
-        q4_fifo.write(ddr_q4[base + i]);
+        q4_fifo.write(base_ptr[i]);
       }
     }
   }
@@ -230,6 +253,15 @@ extern "C" void orbit_pl_wgt_q4_512_batch(
 #pragma HLS INTERFACE s_axilite port=return bundle=control
 #pragma HLS DATAFLOW
 
+  hls::stream<WgtCmdDesc> cmd_fifo_0("cmd_fifo_0");
+  hls::stream<WgtCmdDesc> cmd_fifo_1("cmd_fifo_1");
+  hls::stream<WgtCmdDesc> cmd_fifo_2("cmd_fifo_2");
+  hls::stream<WgtCmdDesc> cmd_fifo_3("cmd_fifo_3");
+#pragma HLS STREAM variable=cmd_fifo_0 depth=32
+#pragma HLS STREAM variable=cmd_fifo_1 depth=32
+#pragma HLS STREAM variable=cmd_fifo_2 depth=32
+#pragma HLS STREAM variable=cmd_fifo_3 depth=32
+
   hls::stream<beat512_t> q4_fifo_0("q4_fifo_0");
   hls::stream<beat512_t> q4_fifo_1("q4_fifo_1");
   hls::stream<beat512_t> q4_fifo_2("q4_fifo_2");
@@ -239,10 +271,12 @@ extern "C" void orbit_pl_wgt_q4_512_batch(
 #pragma HLS STREAM variable=q4_fifo_2 depth=512
 #pragma HLS STREAM variable=q4_fifo_3 depth=512
 
-  ddr_q4_batch_reader<0>(ddr_q4_0, cmd_queue, q4_fifo_0, num_cmds);
-  ddr_q4_batch_reader<1>(ddr_q4_1, cmd_queue, q4_fifo_1, num_cmds);
-  ddr_q4_batch_reader<2>(ddr_q4_2, cmd_queue, q4_fifo_2, num_cmds);
-  ddr_q4_batch_reader<3>(ddr_q4_3, cmd_queue, q4_fifo_3, num_cmds);
+  wgt_cmd_broadcaster(cmd_queue, cmd_fifo_0, cmd_fifo_1, cmd_fifo_2, cmd_fifo_3, num_cmds);
+
+  ddr_q4_batch_reader<0>(ddr_q4_0, cmd_fifo_0, q4_fifo_0, num_cmds);
+  ddr_q4_batch_reader<1>(ddr_q4_1, cmd_fifo_1, q4_fifo_1, num_cmds);
+  ddr_q4_batch_reader<2>(ddr_q4_2, cmd_fifo_2, q4_fifo_2, num_cmds);
+  ddr_q4_batch_reader<3>(ddr_q4_3, cmd_fifo_3, q4_fifo_3, num_cmds);
 
   q4_dequant_batch_emitter<0>(q4_fifo_0, m_b_k0_n0, m_b_k0_n1, m_b_k1_n0, m_b_k1_n1,
                               m_b_k2_n0, m_b_k2_n1, m_b_k3_n0, m_b_k3_n1, total_tiles_all_cmds);

@@ -458,7 +458,8 @@ struct ActCmdDesc {
 };
 struct WgtCmdDesc {
   uint64_t beat512_offset[4];
-  uint32_t m_tiles, n_blocks, k_steps, reserved;
+  uint32_t m_tiles, n_blocks, k_steps, reserved0;
+  uint64_t reserved1, reserved2;
 };
 struct OutCmdDesc {
   uint32_t out_beat512_offset, m_tiles, n_blocks, valid_m;

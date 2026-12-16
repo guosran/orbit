@@ -126,8 +126,9 @@ extern "C" void orbit_pl_out_unpacker_v4(
 
         uint64_t base_col = uint64_t(n_blk) * 8ULL;
         for (uint32_t r = 0; r < cur_valid_rows; ++r) {
-          uint64_t row_addr = uint64_t(cmd.out_beat512_offset) +
-                              (base_row_m + r) * uint64_t(cmd.n_beats512) + base_col;
+#pragma HLS LOOP_FLATTEN off
+          beat512_t *row_ptr = ddr_c + uint64_t(cmd.out_beat512_offset) +
+                               (base_row_m + r) * uint64_t(cmd.n_beats512) + base_col;
           for (uint32_t l = 0; l < 8; ++l) {
 #pragma HLS PIPELINE II=1
             total_cycles++;
@@ -136,7 +137,7 @@ extern "C" void orbit_pl_out_unpacker_v4(
             w.range(255, 128) = c_buf[l][1][r];
             w.range(383, 256) = c_buf[l][2][r];
             w.range(511, 384) = c_buf[l][3][r];
-            ddr_c[row_addr + l] = w;
+            row_ptr[l] = w;
           }
         }
       }

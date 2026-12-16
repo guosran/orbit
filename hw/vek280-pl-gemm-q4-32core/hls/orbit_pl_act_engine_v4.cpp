@@ -72,13 +72,14 @@ extern "C" void orbit_pl_act_engine_v4(
         cur_valid_rows = (rem >= uint64_t(tile_rows)) ? tile_rows : uint32_t(rem);
       }
 
-      // 1. Load A[cur_valid_rows, K] into URAM once per m_blk
+      // 1. Load A[cur_valid_rows, K] into URAM once per m_blk (LOOP_FLATTEN off enables AXI burst!)
       for (uint32_t r = 0; r < cur_valid_rows; ++r) {
-        uint64_t row_off = uint64_t(cmd.act_beat_offset) +
-                           (base_row_m + r) * uint64_t(cmd.k_beats);
+#pragma HLS LOOP_FLATTEN off
+        const beat_t *row_ptr = ddr_a + uint64_t(cmd.act_beat_offset) +
+                                (base_row_m + r) * uint64_t(cmd.k_beats);
         for (uint32_t c = 0; c < cmd.k_beats; ++c) {
 #pragma HLS PIPELINE II=1
-          beat_t w = ddr_a[row_off + c];
+          beat_t w = row_ptr[c];
           uint32_t s = (c >> 3) & 3;
           uint32_t col_s = ((c >> 5) << 3) | (c & 7);
           uint32_t idx = (r << 9) | col_s;

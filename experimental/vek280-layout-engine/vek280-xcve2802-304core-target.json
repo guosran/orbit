@@ -214,6 +214,7 @@
       "target": "aie_memtile_sram",
       "resource": "aie_gmio_dma",
       "latency_ms": 1.00,
+      "initiation_interval_ms": 0.055,
       "bandwidth_bytes_per_ms": 225000.0,
       "transfer_mode": "materialized",
       "comm_mode": "unicast"

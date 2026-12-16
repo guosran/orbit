@@ -1151,11 +1151,14 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
         }
         bool isThreeInVec = (tid->str().find("attn") != std::string::npos ||
                              tid->str().find("gqa") != std::string::npos);
-        int64_t inGmioPerCore = isThreeInVec ? 3 : 2;
-        int64_t outGmioPerCore = 1;
+        int64_t inGmioPerCore =
+            aieAuto->getInteger("num_inputs").value_or(isThreeInVec ? 3 : 2);
+        int64_t outGmioPerCore =
+            aieAuto->getInteger("num_outputs").value_or(1);
         int64_t archMaxInGmio = 0, archMaxOutGmio = 0;
         int64_t archVecMemtileFanout = 1;
         double gmioRoundtripLatMs = 0.0, gmioRoundtripBwBpMs = 0.0;
+        double gmioPerGroupSyncMs = 0.0;
         if (target) {
           for (const auto &r : target->resources) {
             if (r.id == "aie_in_gmio_channels" && r.capacity > 0)
@@ -1171,6 +1174,7 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
             if (l.id == "ps_to_aie_gmio_hostpack") {
               gmioRoundtripLatMs = l.latencyMs;
               gmioRoundtripBwBpMs = l.bandwidthBytesPerMs;
+              gmioPerGroupSyncMs = l.initiationIntervalMs;
             }
           }
         }
@@ -1203,8 +1207,11 @@ bool orbit::taskflow::parseHeterogeneousDomainSearchProblem(
             double tMem = (payloadBytes > 0 && effMemtileGBs > 0.0)
                               ? (double(payloadBytes) / (effMemtileGBs * 1e6))
                               : 0.0;
+            // Per-GMIO-group host sync overhead (measured on VEK280: fewer GMIO groups via
+            // MemTile 1-to-4 broadcast cuts host xrtSyncBOAIENB/WaitGMIO overhead by 2x!).
             double tSync = 0.001 * std::log2(double(cores) + 1.0) +
-                           (fanout > 1 ? 0.003 * double(fanout - 1) : 0.0);
+                           (fanout > 1 ? 0.003 * double(fanout - 1) : 0.0) +
+                           double(gmioGroups) * gmioPerGroupSyncMs;
             HeterogeneousDomainTaskCandidate c;
             c.candidateId = tid->str() + "_aie_" + std::to_string(cores) + "c" +
                             (fanout > 1 ? ("_f" + std::to_string(fanout)) : "");
