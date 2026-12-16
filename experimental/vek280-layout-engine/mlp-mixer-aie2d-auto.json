@@ -1,0 +1,342 @@
+{
+  "host_domain": "ps.arm",
+  "submission_latency_ms": 0.223,
+  "tasks": [
+    {
+      "id": "layernorm1",
+      "candidates": [
+        {
+          "candidate_id": "layernorm1_arm",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 2.9
+        }
+      ],
+      "aie_2d_auto": {
+        "op_kind": "vector",
+        "resource": "aie_vec_slot0",
+        "memory": "aie_memtile_sram",
+        "single_core_ms": 0.7,
+        "payload_bytes": 393216,
+        "memtile_bw_gbs": 38.4,
+        "max_parallel_units": 8,
+        "core_choices": [
+          1,
+          2,
+          4,
+          8
+        ]
+      }
+    },
+    {
+      "id": "token_mlp_fc1",
+      "candidates": [
+        {
+          "candidate_id": "token_mlp_fc1_arm",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 8.5
+        }
+      ],
+      "aie_2d_auto": {
+        "op_kind": "gemm",
+        "resource": "aie_gemm_slot0",
+        "memory": "aie_memtile_sram",
+        "M": 768,
+        "K": 256,
+        "N": 384,
+        "base_m_tile": 32,
+        "base_k_tile": 64,
+        "base_n_tile": 32,
+        "core_sustained_gflops": 62.5,
+        "plio_gbs": 4.8,
+        "ddr_bw_gbs": 40.0,
+        "k_cascade_choices": [
+          1,
+          2,
+          4,
+          8
+        ],
+        "n_parallel_choices": [
+          1,
+          2,
+          4,
+          6,
+          8,
+          12,
+          16
+        ],
+        "weight_bits_per_elem": 16.0
+      }
+    },
+    {
+      "id": "gelu1",
+      "candidates": [
+        {
+          "candidate_id": "gelu1_arm",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 0.98
+        }
+      ],
+      "aie_2d_auto": {
+        "op_kind": "vector",
+        "resource": "aie_vec_slot1",
+        "memory": "aie_memtile_sram",
+        "single_core_ms": 0.38,
+        "payload_bytes": 589824,
+        "memtile_bw_gbs": 38.4,
+        "max_parallel_units": 16,
+        "core_choices": [
+          1,
+          2,
+          4,
+          8,
+          16
+        ]
+      }
+    },
+    {
+      "id": "token_mlp_fc2",
+      "candidates": [
+        {
+          "candidate_id": "token_mlp_fc2_arm",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 8.5
+        }
+      ],
+      "aie_2d_auto": {
+        "op_kind": "gemm",
+        "resource": "aie_gemm_slot1",
+        "memory": "aie_memtile_sram",
+        "M": 768,
+        "K": 384,
+        "N": 256,
+        "base_m_tile": 32,
+        "base_k_tile": 64,
+        "base_n_tile": 32,
+        "core_sustained_gflops": 62.5,
+        "plio_gbs": 4.8,
+        "ddr_bw_gbs": 40.0,
+        "k_cascade_choices": [
+          1,
+          2,
+          4,
+          8
+        ],
+        "n_parallel_choices": [
+          1,
+          2,
+          4,
+          6,
+          8,
+          12,
+          16
+        ],
+        "weight_bits_per_elem": 16.0
+      }
+    },
+    {
+      "id": "layernorm2",
+      "candidates": [
+        {
+          "candidate_id": "layernorm2_arm",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 2.9
+        }
+      ],
+      "aie_2d_auto": {
+        "op_kind": "vector",
+        "resource": "aie_vec_slot2",
+        "memory": "aie_memtile_sram",
+        "single_core_ms": 0.7,
+        "payload_bytes": 393216,
+        "memtile_bw_gbs": 38.4,
+        "max_parallel_units": 8,
+        "core_choices": [
+          1,
+          2,
+          4,
+          8
+        ]
+      }
+    },
+    {
+      "id": "chan_mlp_fc1",
+      "candidates": [
+        {
+          "candidate_id": "chan_mlp_fc1_arm",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 68.0
+        }
+      ],
+      "aie_2d_auto": {
+        "op_kind": "gemm",
+        "resource": "aie_gemm_slot2",
+        "memory": "aie_memtile_sram",
+        "M": 256,
+        "K": 768,
+        "N": 3072,
+        "base_m_tile": 32,
+        "base_k_tile": 64,
+        "base_n_tile": 32,
+        "core_sustained_gflops": 62.5,
+        "plio_gbs": 4.8,
+        "ddr_bw_gbs": 40.0,
+        "k_cascade_choices": [
+          1,
+          2,
+          4,
+          8
+        ],
+        "n_parallel_choices": [
+          1,
+          2,
+          4,
+          6,
+          8,
+          12,
+          16
+        ],
+        "weight_bits_per_elem": 16.0
+      }
+    },
+    {
+      "id": "gelu2",
+      "candidates": [
+        {
+          "candidate_id": "gelu2_arm",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 2.6
+        }
+      ],
+      "aie_2d_auto": {
+        "op_kind": "vector",
+        "resource": "aie_vec_slot3",
+        "memory": "aie_memtile_sram",
+        "single_core_ms": 1.02,
+        "payload_bytes": 1572864,
+        "memtile_bw_gbs": 38.4,
+        "max_parallel_units": 16,
+        "core_choices": [
+          1,
+          2,
+          4,
+          8,
+          16
+        ]
+      }
+    },
+    {
+      "id": "chan_mlp_fc2",
+      "candidates": [
+        {
+          "candidate_id": "chan_mlp_fc2_arm",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 68.0
+        }
+      ],
+      "aie_2d_auto": {
+        "op_kind": "gemm",
+        "resource": "aie_gemm_slot3",
+        "memory": "aie_memtile_sram",
+        "M": 256,
+        "K": 3072,
+        "N": 768,
+        "base_m_tile": 32,
+        "base_k_tile": 64,
+        "base_n_tile": 32,
+        "core_sustained_gflops": 62.5,
+        "plio_gbs": 4.8,
+        "ddr_bw_gbs": 40.0,
+        "k_cascade_choices": [
+          1,
+          2,
+          4,
+          8
+        ],
+        "n_parallel_choices": [
+          1,
+          2,
+          4,
+          6,
+          8,
+          12,
+          16
+        ],
+        "weight_bits_per_elem": 16.0
+      }
+    }
+  ],
+  "edges": [
+    {
+      "producer": "layernorm1",
+      "consumer": "token_mlp_fc1",
+      "payload_bytes": 393216,
+      "dims": 2,
+      "max_stride_bytes": 393216,
+      "stream_tiles": 256
+    },
+    {
+      "producer": "token_mlp_fc1",
+      "consumer": "gelu1",
+      "payload_bytes": 589824,
+      "dims": 2,
+      "max_stride_bytes": 589824,
+      "stream_tiles": 256
+    },
+    {
+      "producer": "gelu1",
+      "consumer": "token_mlp_fc2",
+      "payload_bytes": 589824,
+      "dims": 2,
+      "max_stride_bytes": 589824,
+      "stream_tiles": 256
+    },
+    {
+      "producer": "token_mlp_fc2",
+      "consumer": "layernorm2",
+      "payload_bytes": 393216,
+      "dims": 2,
+      "max_stride_bytes": 393216,
+      "stream_tiles": 256
+    },
+    {
+      "producer": "layernorm2",
+      "consumer": "chan_mlp_fc1",
+      "payload_bytes": 393216,
+      "dims": 2,
+      "max_stride_bytes": 393216,
+      "stream_tiles": 256
+    },
+    {
+      "producer": "chan_mlp_fc1",
+      "consumer": "gelu2",
+      "payload_bytes": 1572864,
+      "dims": 2,
+      "max_stride_bytes": 1572864,
+      "stream_tiles": 256
+    },
+    {
+      "producer": "gelu2",
+      "consumer": "chan_mlp_fc2",
+      "payload_bytes": 1572864,
+      "dims": 2,
+      "max_stride_bytes": 1572864,
+      "stream_tiles": 256
+    }
+  ]
+}

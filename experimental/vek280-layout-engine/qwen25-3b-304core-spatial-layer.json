@@ -1,0 +1,397 @@
+{
+  "host_domain": "ps.arm",
+  "submission_latency_ms": 0.223,
+  "tasks": [
+    {
+      "id": "rmsnorm1",
+      "candidates": [
+        {
+          "candidate_id": "rmsnorm1_arm",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 0.92
+        },
+        {
+          "candidate_id": "rmsnorm1_aie_4c",
+          "domain": "aie.array",
+          "resource": "aie_vec_slot0",
+          "memory": "aie_memtile_sram",
+          "compute_ms": 0.14,
+          "static_resource_demands": {
+            "aie_ml_cores": 4
+          }
+        },
+        {
+          "candidate_id": "rmsnorm1_aie_8c",
+          "domain": "aie.array",
+          "resource": "aie_vec_slot0",
+          "memory": "aie_memtile_sram",
+          "compute_ms": 0.08,
+          "static_resource_demands": {
+            "aie_ml_cores": 8
+          }
+        },
+        {
+          "candidate_id": "rmsnorm1_pl",
+          "domain": "pl.fabric",
+          "resource": "pl_fabric_ip",
+          "memory": "pl_uram_cache",
+          "compute_ms": 0.045,
+          "static_resource_demands": {
+            "pl_lut": 8200,
+            "pl_bram": 8,
+            "pl_dsp58": 16,
+            "aie_plio_ports": 4
+          }
+        }
+      ]
+    },
+    {
+      "id": "qkv_proj",
+      "candidates": [
+        {
+          "candidate_id": "qkv_aie_16c",
+          "domain": "aie.array",
+          "resource": "aie_gemm_slot0",
+          "memory": "aie_memtile_sram",
+          "compute_ms": 1.25,
+          "static_resource_demands": {
+            "aie_ml_cores": 16,
+            "aie_plio_ports": 12
+          }
+        },
+        {
+          "candidate_id": "qkv_aie_32c",
+          "domain": "aie.array",
+          "resource": "aie_gemm_slot0",
+          "memory": "aie_memtile_sram",
+          "compute_ms": 0.68,
+          "static_resource_demands": {
+            "aie_ml_cores": 32,
+            "aie_plio_ports": 20
+          }
+        },
+        {
+          "candidate_id": "qkv_aie_64c",
+          "domain": "aie.array",
+          "resource": "aie_gemm_slot0",
+          "memory": "aie_memtile_sram",
+          "compute_ms": 0.39,
+          "static_resource_demands": {
+            "aie_ml_cores": 64,
+            "aie_plio_ports": 36
+          }
+        }
+      ]
+    },
+    {
+      "id": "rope_gqa_attn",
+      "candidates": [
+        {
+          "candidate_id": "attn_arm",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 4.1
+        },
+        {
+          "candidate_id": "attn_aie_16c",
+          "domain": "aie.array",
+          "resource": "aie_vec_slot1",
+          "memory": "aie_memtile_sram",
+          "compute_ms": 0.55,
+          "static_resource_demands": {
+            "aie_ml_cores": 16
+          }
+        },
+        {
+          "candidate_id": "attn_aie_32c",
+          "domain": "aie.array",
+          "resource": "aie_vec_slot1",
+          "memory": "aie_memtile_sram",
+          "compute_ms": 0.32,
+          "static_resource_demands": {
+            "aie_ml_cores": 32
+          }
+        },
+        {
+          "candidate_id": "attn_pl",
+          "domain": "pl.fabric",
+          "resource": "pl_fabric_ip",
+          "memory": "pl_uram_cache",
+          "compute_ms": 0.35,
+          "static_resource_demands": {
+            "pl_lut": 48000,
+            "pl_bram": 64,
+            "pl_uram": 32,
+            "pl_dsp58": 128,
+            "aie_plio_ports": 8
+          }
+        }
+      ]
+    },
+    {
+      "id": "o_proj",
+      "candidates": [
+        {
+          "candidate_id": "o_aie_16c",
+          "domain": "aie.array",
+          "resource": "aie_gemm_slot1",
+          "memory": "aie_memtile_sram",
+          "compute_ms": 0.96,
+          "static_resource_demands": {
+            "aie_ml_cores": 16,
+            "aie_plio_ports": 12
+          }
+        },
+        {
+          "candidate_id": "o_aie_32c",
+          "domain": "aie.array",
+          "resource": "aie_gemm_slot1",
+          "memory": "aie_memtile_sram",
+          "compute_ms": 0.519,
+          "static_resource_demands": {
+            "aie_ml_cores": 32,
+            "aie_plio_ports": 20
+          }
+        },
+        {
+          "candidate_id": "o_aie_64c",
+          "domain": "aie.array",
+          "resource": "aie_gemm_slot1",
+          "memory": "aie_memtile_sram",
+          "compute_ms": 0.3,
+          "static_resource_demands": {
+            "aie_ml_cores": 64,
+            "aie_plio_ports": 36
+          }
+        }
+      ]
+    },
+    {
+      "id": "rmsnorm2",
+      "candidates": [
+        {
+          "candidate_id": "rmsnorm2_arm",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 0.92
+        },
+        {
+          "candidate_id": "rmsnorm2_aie_4c",
+          "domain": "aie.array",
+          "resource": "aie_vec_slot2",
+          "memory": "aie_memtile_sram",
+          "compute_ms": 0.14,
+          "static_resource_demands": {
+            "aie_ml_cores": 4
+          }
+        },
+        {
+          "candidate_id": "rmsnorm2_aie_8c",
+          "domain": "aie.array",
+          "resource": "aie_vec_slot2",
+          "memory": "aie_memtile_sram",
+          "compute_ms": 0.08,
+          "static_resource_demands": {
+            "aie_ml_cores": 8
+          }
+        },
+        {
+          "candidate_id": "rmsnorm2_pl",
+          "domain": "pl.fabric",
+          "resource": "pl_fabric_ip",
+          "memory": "pl_uram_cache",
+          "compute_ms": 0.045,
+          "static_resource_demands": {
+            "pl_lut": 8200,
+            "pl_bram": 8,
+            "pl_dsp58": 16,
+            "aie_plio_ports": 4
+          }
+        }
+      ]
+    },
+    {
+      "id": "gate_up_proj",
+      "candidates": [
+        {
+          "candidate_id": "gate_up_aie_32c",
+          "domain": "aie.array",
+          "resource": "aie_gemm_slot2",
+          "memory": "aie_memtile_sram",
+          "compute_ms": 1.65,
+          "static_resource_demands": {
+            "aie_ml_cores": 32,
+            "aie_plio_ports": 20
+          }
+        },
+        {
+          "candidate_id": "gate_up_aie_64c",
+          "domain": "aie.array",
+          "resource": "aie_gemm_slot2",
+          "memory": "aie_memtile_sram",
+          "compute_ms": 0.92,
+          "static_resource_demands": {
+            "aie_ml_cores": 64,
+            "aie_plio_ports": 36
+          }
+        },
+        {
+          "candidate_id": "gate_up_aie_96c",
+          "domain": "aie.array",
+          "resource": "aie_gemm_slot2",
+          "memory": "aie_memtile_sram",
+          "compute_ms": 0.68,
+          "static_resource_demands": {
+            "aie_ml_cores": 96,
+            "aie_plio_ports": 48
+          }
+        }
+      ]
+    },
+    {
+      "id": "swiglu",
+      "candidates": [
+        {
+          "candidate_id": "swiglu_arm",
+          "domain": "ps.arm",
+          "resource": "arm_a72_neon",
+          "memory": "ddr_lpddr4",
+          "compute_ms": 2.26
+        },
+        {
+          "candidate_id": "swiglu_aie_8c",
+          "domain": "aie.array",
+          "resource": "aie_vec_slot3",
+          "memory": "aie_memtile_sram",
+          "compute_ms": 0.24,
+          "static_resource_demands": {
+            "aie_ml_cores": 8
+          }
+        },
+        {
+          "candidate_id": "swiglu_aie_16c",
+          "domain": "aie.array",
+          "resource": "aie_vec_slot3",
+          "memory": "aie_memtile_sram",
+          "compute_ms": 0.14,
+          "static_resource_demands": {
+            "aie_ml_cores": 16
+          }
+        },
+        {
+          "candidate_id": "swiglu_pl",
+          "domain": "pl.fabric",
+          "resource": "pl_fabric_ip",
+          "memory": "pl_uram_cache",
+          "compute_ms": 0.12,
+          "static_resource_demands": {
+            "pl_lut": 11500,
+            "pl_uram": 8,
+            "pl_dsp58": 32,
+            "aie_plio_ports": 4
+          }
+        }
+      ]
+    },
+    {
+      "id": "down_proj",
+      "candidates": [
+        {
+          "candidate_id": "down_aie_32c",
+          "domain": "aie.array",
+          "resource": "aie_gemm_slot3",
+          "memory": "aie_memtile_sram",
+          "compute_ms": 1.108,
+          "static_resource_demands": {
+            "aie_ml_cores": 32,
+            "aie_plio_ports": 20
+          }
+        },
+        {
+          "candidate_id": "down_aie_64c",
+          "domain": "aie.array",
+          "resource": "aie_gemm_slot3",
+          "memory": "aie_memtile_sram",
+          "compute_ms": 0.62,
+          "static_resource_demands": {
+            "aie_ml_cores": 64,
+            "aie_plio_ports": 36
+          }
+        },
+        {
+          "candidate_id": "down_aie_96c",
+          "domain": "aie.array",
+          "resource": "aie_gemm_slot3",
+          "memory": "aie_memtile_sram",
+          "compute_ms": 0.46,
+          "static_resource_demands": {
+            "aie_ml_cores": 96,
+            "aie_plio_ports": 48
+          }
+        }
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "producer": "rmsnorm1",
+      "consumer": "qkv_proj",
+      "payload_bytes": 126976,
+      "dims": 2,
+      "max_stride_bytes": 126976,
+      "stream_tiles": 31
+    },
+    {
+      "producer": "qkv_proj",
+      "consumer": "rope_gqa_attn",
+      "payload_bytes": 158720,
+      "dims": 2,
+      "max_stride_bytes": 158720,
+      "stream_tiles": 31
+    },
+    {
+      "producer": "rope_gqa_attn",
+      "consumer": "o_proj",
+      "payload_bytes": 126976,
+      "dims": 2,
+      "max_stride_bytes": 126976,
+      "stream_tiles": 31
+    },
+    {
+      "producer": "o_proj",
+      "consumer": "rmsnorm2",
+      "payload_bytes": 126976,
+      "dims": 2,
+      "max_stride_bytes": 126976,
+      "stream_tiles": 31
+    },
+    {
+      "producer": "rmsnorm2",
+      "consumer": "gate_up_proj",
+      "payload_bytes": 126976,
+      "dims": 2,
+      "max_stride_bytes": 126976,
+      "stream_tiles": 31
+    },
+    {
+      "producer": "gate_up_proj",
+      "consumer": "swiglu",
+      "payload_bytes": 1364992,
+      "dims": 2,
+      "max_stride_bytes": 1364992,
+      "stream_tiles": 31
+    },
+    {
+      "producer": "swiglu",
+      "consumer": "down_proj",
+      "payload_bytes": 682496,
+      "dims": 2,
+      "max_stride_bytes": 682496,
+      "stream_tiles": 31
+    }
+  ]
+}

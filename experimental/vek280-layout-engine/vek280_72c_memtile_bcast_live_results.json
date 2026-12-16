@@ -1,0 +1,68 @@
+{
+  "board": "AMD Versal VEK280 (xcve2802-vsvh1760-2MP-e-S)",
+  "xclbin": "/tmp/orbit_vek280_auto72_bcast/orbit_vek280_auto72_bcast.xclbin",
+  "pl_freq_mhz": 300.0,
+  "post_route_timing": {
+    "wns_ns": 0.032,
+    "tns_ns": 0.0,
+    "whs_ns": 0.001,
+    "ths_ns": 0.0
+  },
+  "architecture_file": "/home/shiran/project/orbit/experimental/vek280-layout-engine/vek280-xcve2802-304core-target.json",
+  "total_aie_cores": 72,
+  "plio_in_used": 36,
+  "gmio_in_used": 24,
+  "graphs": {
+    "g0": "32c BF16 GEMM (PLIO)",
+    "g_vec_gqa_attn": "16c_f4 Causal GQA Attention (MemTile 1-to-4, 12 in-GMIO / 4 out-GMIO)",
+    "g_vec_swiglu": "8c_f4 SwiGLU (MemTile 1-to-4, 4 in-GMIO / 2 out-GMIO)",
+    "g_vec_rmsnorm": "8c_f4 RMSNorm (MemTile 1-to-4, 4 in-GMIO / 2 out-GMIO)",
+    "g_vec_rope": "8c_f4 RoPE (MemTile 1-to-4, 4 in-GMIO / 2 out-GMIO)"
+  },
+  "measurements": {
+    "gqa_attn_16heads_32x128": {
+      "cos_sim": 0.999998,
+      "avg_us": 1046.3,
+      "best_us": 1037.2,
+      "us_per_head": 65.4,
+      "baseline_4c_no_bcast_us_per_head": 253.8,
+      "speedup_vs_4c_no_bcast": 3.88
+    },
+    "rope_8heads_128": {
+      "cos_sim": 0.999996,
+      "latency_us": 262.2,
+      "us_per_head": 32.8,
+      "baseline_1c_no_bcast_us_per_head": 122.6,
+      "speedup_vs_1c_no_bcast": 3.74
+    },
+    "qwen25_3b_36layer_e2e": {
+      "prompt": "What is an FPGA? Answer in one short sentence.",
+      "prompt_tokens": 31,
+      "generated_tokens": 24,
+      "decoded_output": "Field-Programmable Gate Array is a configurable semiconductor that can have its circuits configured by a user via a software tool",
+      "prefill_ttft_ms": 345.1,
+      "prefill_gemm_xrt_ms": 191.5,
+      "prefill_non_gemm_ms": 153.6,
+      "baseline_32c_prefill_ttft_ms": 383.5,
+      "baseline_32c_prefill_non_gemm_ms": 288.2,
+      "decode_ms_per_tok": 92.9,
+      "decode_tok_per_s": 10.76,
+      "decode_hw_ms": 69.5
+    },
+    "qwen25_3b_36layer_all5_aie_e2e": {
+      "prompt": "What is an FPGA? Answer in one short sentence.",
+      "prompt_tokens": 31,
+      "generated_tokens": 24,
+      "decoded_output": "Field-Programmable Gate Array is an integrated circuit that can have its circuitry redefined after creation, unlike a",
+      "active_aie_graphs": "gemm=32c, rmsnorm=8c_f4, rope=8c_f4, gqa_attn=16c_f4, swiglu=8c_f4",
+      "prefill_ttft_ms": 497.5,
+      "prefill_gemm_xrt_ms": 96.6,
+      "prefill_gmio_vec_attn_ms": 400.9,
+      "decode_ms_per_tok": 127.1,
+      "decode_tok_per_s": 7.87,
+      "decode_hw_ms": 69.9,
+      "decode_gmio_vec_ms": 44.8,
+      "insight": "Zero-copy cut Prefill GEMM+XRT from 191.5 ms to 96.6 ms (-94.9 ms). Offloading standalone memory-bound RMSNorm/RoPE/SwiGLU over DDR-roundtrip GMIO adds ~247 ms (Prefill) / ~36 ms (Decode) host-pack + GMIO sync overhead, proving why ORBIT's heterogeneous placement should keep Attention+GEMM on AIE while only offloading tiny elementwise ops when on-chip chained (no DDR roundtrip)."
+    }
+  }
+}
