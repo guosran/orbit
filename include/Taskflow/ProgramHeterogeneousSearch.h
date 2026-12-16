@@ -38,5 +38,77 @@ ProgramSearchResult
 searchProgramHeterogeneous(const GenericAnalysis &,
                            const ProgramHeterogeneousEvaluator &,
                            const ProgramHeterogeneousSearchOptions & = {});
+
+// Generalized N-domain heterogeneous placement and link search over any
+// StaticConfig (e.g. PS ARM + PL Fabric + AIE-ML), with spatial-static budget
+// pruning (LUT/BRAM/URAM/DSP58), DMA capability filtering, streaming PLIO
+// overlap, and host submission chaining.
+struct HeterogeneousDomainTaskCandidate {
+  std::string candidateId;
+  HeterogeneousDomainTaskSpec spec;
+};
+
+struct HeterogeneousDomainEdgeCandidate {
+  size_t producerTask = 0;
+  size_t consumerTask = 0;
+  int64_t payloadBytes = 0;
+  int64_t dims = 1;
+  int64_t maxStrideBytes = 0;
+  int64_t streamTiles = 1;
+  // Empty: auto-discover compatible links from StaticConfig::transfers (plus
+  // "" for same-memory / shortest-path routing). Non-empty: restrict to these
+  // explicit linkIds ("" allows automatic routing).
+  std::vector<std::string> candidateLinkIds;
+};
+
+struct HeterogeneousDomainSearchProblem {
+  std::vector<std::vector<HeterogeneousDomainTaskCandidate>> taskCandidates;
+  std::vector<HeterogeneousDomainEdgeCandidate> edges;
+  std::string hostDomain = "ps.arm";
+  double submissionLatencyMs = 0.0;
+};
+
+struct HeterogeneousDomainSearchOptions {
+  bool allowStreamingChaining = true;
+  bool searchChainingPolicy = false;
+  int64_t maxEvaluations = 262144;
+  double wallSeconds = 60.0;
+};
+
+struct HeterogeneousDomainSearchResult {
+  bool found = false;
+  bool exhaustive = false;
+  HeterogeneousDomainMappingChoice bestChoice;
+  HeterogeneousDomainMappingResult bestEvaluation;
+  std::vector<std::string> bestTaskCandidateIds;
+  std::vector<std::string> bestEdgeLinkIds;
+  int64_t evaluatedCount = 0;
+  int64_t feasibleCount = 0;
+  int64_t infeasibleCount = 0;
+  int64_t prunedSpatialCount = 0;
+  int64_t prunedDmaCount = 0;
+  int64_t prunedEndpointCount = 0;
+  std::string message;
+};
+
+bool buildHeterogeneousDomainSearchSpace(
+    const StaticConfig &target,
+    const HeterogeneousDomainSearchProblem &problem,
+    const HeterogeneousDomainSearchOptions &options,
+    ProgramSearchSpace &space, std::string &error);
+
+HeterogeneousDomainSearchResult searchHeterogeneousDomainMapping(
+    const StaticConfig &target,
+    const HeterogeneousDomainSearchProblem &problem,
+    const HeterogeneousDomainSearchOptions &options = {});
+
+bool parseHeterogeneousDomainSearchProblem(
+    const llvm::json::Value &input, HeterogeneousDomainSearchProblem &problem,
+    std::string &error, const StaticConfig *target = nullptr);
+
+llvm::json::Value serializeHeterogeneousDomainSearchResult(
+    const StaticConfig &target,
+    const HeterogeneousDomainSearchProblem &problem,
+    const HeterogeneousDomainSearchResult &result);
 } // namespace orbit::taskflow
 #endif

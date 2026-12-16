@@ -8,6 +8,8 @@
 #include "Taskflow/ProgramAllSearch.h"
 #include "Taskflow/ProgramDataRetention.h"
 #include "Taskflow/ProgramHeterogeneousSearch.h"
+#include "Taskflow/VEK280Codegen.h"
+#include "Taskflow/NPU1Codegen.h"
 #include "Taskflow/ProgramInvocationEvaluation.h"
 #include "Taskflow/ProgramJointMILP.h"
 #include "Taskflow/ProgramJointSearch.h"
@@ -124,6 +126,24 @@ static cl::opt<std::string> heterogeneousProgramSearch(
         "heterogeneous-program-assignment",
         cl::desc("Evaluate one assignment from the declared heterogeneous "
                  "search domain without solving"));
+static cl::opt<bool> heterogeneousDomainSearch(
+    "heterogeneous-domain-search",
+    cl::desc("N-domain heterogeneous placement, link, and spatial-static "
+             "budget search from a problem JSON and --target-config"));
+static cl::opt<bool> heterogeneousDomainChainingSearch(
+    "heterogeneous-domain-chaining-search", cl::init(true),
+    cl::desc("Search both chained and unchained streaming accelerator regions"));
+static cl::opt<std::string> emitVEK280Dir(
+    "emit-vek280",
+    cl::desc("Emit auto-generated VEK280 AIE graph, system.cfg, and host "
+             "schedule from --heterogeneous-domain-search into this directory"));
+static cl::opt<std::string> emitAieNpu1Dir(
+    "emit-aie-npu1",
+    cl::desc("Run ORBIT NPU1 search on Amoeba Taskflow MLIR (from --convert-linalg-to-taskflow) "
+             "and emit standalone barrier-free aie.device(npu1) MLIR into this directory"));
+static cl::opt<std::string> npu1KernelObj(
+    "npu1-kernel-obj", cl::init("mm_bf16.o"),
+    cl::desc("Path to compiled AIE2 microkernel .o linked into --emit-aie-npu1 cores"));
 static cl::opt<bool> genericAnalyze("generic-analyze"),
     genericMap("generic-map"), lowerAIR("lower-to-air"),
     nativeInterface("native-interface"), airPassPipeline("air-pass-pipeline"),
@@ -293,6 +313,74 @@ int main(int argc, char **argv) {
     out.clear_error();
     return false;
   };
+  if (heterogeneousDomainSearch) {
+    if (targetConfig.empty())
+      return fatal(
+          "heterogeneous-domain-search requires --target-config=<target.json>");
+    auto targetJson = readJSON(targetConfig);
+    if (!targetJson)
+      return fatal(llvm::toString(targetJson.takeError()));
+    StaticConfig target;
+    if (!parseMemoryArchitecture(*targetJson, target, error))
+      return fatal(error);
+    auto problemJson = llvm::json::parse(text);
+    if (!problemJson)
+      return fatal(llvm::toString(problemJson.takeError()));
+    HeterogeneousDomainSearchProblem problem;
+    if (!parseHeterogeneousDomainSearchProblem(*problemJson, problem, error,
+                                               &target))
+      return fatal(error);
+    HeterogeneousDomainSearchOptions opts;
+    opts.searchChainingPolicy = heterogeneousDomainChainingSearch;
+    auto searchRes = searchHeterogeneousDomainMapping(target, problem, opts);
+    auto outJson =
+        serializeHeterogeneousDomainSearchResult(target, problem, searchRes);
+    if (!writeJSON(searchOutput, outJson))
+      return fatal(error);
+    if (!emitVEK280Dir.empty()) {
+      if (!emitVEK280Project(target, problem, searchRes, emitVEK280Dir, error))
+        return fatal(error);
+    }
+    return searchRes.found ? 0 : 1;
+  }
+  if (!emitVEK280Dir.empty())
+    return fatal("--emit-vek280 requires --heterogeneous-domain-search");
+  if (!emitAieNpu1Dir.empty()) {
+    StaticConfig targetCfg;
+    const StaticConfig *targetPtr = nullptr;
+    if (!targetConfig.empty()) {
+      auto targetJson = readJSON(targetConfig);
+      if (!targetJson)
+        return fatal(llvm::toString(targetJson.takeError()));
+      if (!parseMemoryArchitecture(*targetJson, targetCfg, error))
+        return fatal(error);
+      targetPtr = &targetCfg;
+    }
+    std::vector<taskflow::TaskflowMatmulOp> ops;
+    if (!taskflow::parseAmoebaTaskflowMatmuls(input, ops, error))
+      return fatal(error);
+    for (size_t i = 0; i < ops.size(); ++i) {
+      taskflow::NPU1SchedulePlan plan;
+      if (!taskflow::searchOptimalNPU1Schedule(ops[i], plan, error, targetPtr))
+        return fatal(error);
+      std::string outSubDir =
+          ops.size() == 1 ? emitAieNpu1Dir
+                          : (emitAieNpu1Dir + "/" + ops[i].taskName);
+      if (!taskflow::emitNPU1AieMlir(ops[i], plan, npu1KernelObj, outSubDir, error))
+        return fatal(error);
+      llvm::outs() << "[ORBIT-NPU1] " << ops[i].taskName << " ("
+                   << ops[i].M << "x" << ops[i].K << "x" << ops[i].N << " "
+                   << ops[i].inType << "->" << ops[i].outType << ") -> tile="
+                   << plan.m << "x" << plan.k << "x" << plan.n
+                   << " 5D=" << (plan.bPacked5D ? "on" : "off")
+                   << " ports=" << (plan.dualPortShim ? "2+2" : "1+1")
+                   << " barrier_free=" << (plan.barrierFreeStream ? "on" : "off")
+                   << " (eval=" << plan.candidatesEvaluated
+                   << ", rejSRAM=" << plan.candidatesRejectedSram
+                   << ", rejDMA=" << plan.candidatesRejectedDma << ")\n";
+    }
+    return 0;
+  }
   std::string normalizedSourceText, specializedSourceText;
   if (!specializationWitness.empty() && specializeArguments.empty())
     return fatal("specialization-witness requires specialize-arguments");
