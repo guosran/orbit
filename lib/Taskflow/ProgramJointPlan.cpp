@@ -236,6 +236,8 @@ bool orbit::taskflow::materializeProgramJointSolution(
   GenericMappingPlan adapter;
   adapter.strategy = "serial-tiled";
   adapter.memoryBinding.hostMemory = d.hostMemory;
+  adapter.memoryBinding.computeResource.clear();
+  adapter.memoryBinding.localMemory.clear();
   for (size_t t = 0; t < source.tasks.size(); ++t)
     adapter.taskImplementations.push_back({t, "scalar", -1, 1});
   auto host = programMemory(d.target, d.hostMemory);

@@ -33,5 +33,24 @@ bool programResourceDemands(const StaticConfig &,
 // backend.
 bool checkProgramTargetBinding(const StaticConfig &, ProgramTargetBindingView,
                                int64_t payloadCapacity, std::string &error);
+// Sum all co-resident demands targeting "spatial_static" resources (expanding
+// transitive sharedResources) across all active PL/hardware nodes and active
+// transforming links, rejecting any overlay exceeding physical fabric capacity.
+bool checkStaticSpatialBudget(
+    const StaticConfig &,
+    const std::vector<std::map<std::string, int64_t>> &activeDemands,
+    std::map<std::string, int64_t> &usedSpatial, std::string &error);
+// Check whether a directed link's DMA capability (min/max bytes, maxDims,
+// maxStrideBytes) legally supports a transfer geometry.
+bool checkLinkDmaCapability(const StaticTransfer &link, int64_t dims,
+                            int64_t maxStrideBytes, int64_t payloadBytes,
+                            std::string &error);
+// Estimate link transfer duration in milliseconds, accounting for Materialized
+// (store-and-forward) vs. Streaming (pipelined II + fill latency) semantics.
+// Estimate transfer time (ms) on a link, supporting both materialized and
+// streaming modes. Returns false if payloadBytes > 0 on an uncalibrated link.
+bool tryEstimateLinkTransferMs(const StaticTransfer &link, int64_t payloadBytes,
+                               int64_t streamTiles, double &outMs,
+                               std::string &error);
 } // namespace orbit::taskflow
 #endif

@@ -150,3 +150,90 @@ bool orbit::taskflow::programResourceDemands(
   }
   return fail(error, "resource implication closure did not converge");
 }
+
+bool orbit::taskflow::checkStaticSpatialBudget(
+    const StaticConfig &c,
+    const std::vector<std::map<std::string, int64_t>> &activeDemands,
+    std::map<std::string, int64_t> &usedSpatial, std::string &error) {
+  usedSpatial.clear();
+  if (!validateMemoryArchitecture(c, error))
+    return false;
+  for (const auto &base : activeDemands) {
+    if (base.empty())
+      continue;
+    std::map<std::string, int64_t> expanded;
+    if (!programResourceDemands(c, base, expanded, error))
+      return false;
+    for (const auto &entry : expanded) {
+      auto resource = programResource(c, entry.first);
+      if (!resource || resource->allocationMode != "spatial_static") {
+        continue;
+      }
+      int64_t &sum = usedSpatial[entry.first];
+      if (entry.second > INT64_MAX - sum) {
+        return fail(error, "spatial_static budget overflow on " + entry.first);
+      }
+      sum += entry.second;
+      if (sum > resource->capacity) {
+        return fail(error, "spatial_static budget exceeded on " + entry.first +
+                               " (" + std::to_string(sum) + " > " +
+                               std::to_string(resource->capacity) + ")");
+      }
+    }
+  }
+  return true;
+}
+
+bool orbit::taskflow::checkLinkDmaCapability(const StaticTransfer &link,
+                                             int64_t dims,
+                                             int64_t maxStrideBytes,
+                                             int64_t payloadBytes,
+                                             std::string &error) {
+  if (payloadBytes < link.minBytes || payloadBytes > link.maxBytes)
+    return fail(error, "link " + link.id + " payload out of bounds (" +
+                           std::to_string(payloadBytes) + " B)");
+  if (link.maxDims > 0 && dims > link.maxDims)
+    return fail(error, "link " + link.id + " exceeds max_dims (" +
+                           std::to_string(dims) + " > " +
+                           std::to_string(link.maxDims) + ")");
+  if (link.maxStrideBytes > 0 && maxStrideBytes > link.maxStrideBytes)
+    return fail(error, "link " + link.id + " exceeds max_stride_bytes (" +
+                           std::to_string(maxStrideBytes) + " > " +
+                           std::to_string(link.maxStrideBytes) + ")");
+  return true;
+}
+
+bool orbit::taskflow::tryEstimateLinkTransferMs(const StaticTransfer &link,
+                                                int64_t payloadBytes,
+                                                int64_t streamTiles,
+                                                double &outMs,
+                                                std::string &error) {
+  if (payloadBytes < 0 || streamTiles <= 0) {
+    return fail(error, "invalid payloadBytes or streamTiles on link " + link.id);
+  }
+  if (!std::isfinite(link.latencyMs) || link.latencyMs < 0.0 ||
+      !std::isfinite(link.bandwidthBytesPerMs) ||
+      !std::isfinite(link.initiationIntervalMs) ||
+      link.initiationIntervalMs < 0.0) {
+    return fail(error, "invalid non-finite/negative cost fields on link " +
+                           link.id);
+  }
+  if (payloadBytes > 0 && link.bandwidthBytesPerMs <= 0.0) {
+    return fail(error, "uncalibrated bandwidth on link " + link.id +
+                           " for non-zero payload");
+  }
+  double bwMs = (payloadBytes > 0)
+                    ? (static_cast<double>(payloadBytes) /
+                       link.bandwidthBytesPerMs)
+                    : 0.0;
+  if (link.transferMode == "streaming") {
+    double pipeMs = (streamTiles > 1 && link.initiationIntervalMs > 0.0)
+                        ? static_cast<double>(streamTiles - 1) *
+                              link.initiationIntervalMs
+                        : bwMs;
+    outMs = link.latencyMs + std::max(pipeMs, bwMs);
+    return true;
+  }
+  outMs = link.latencyMs + bwMs;
+  return true;
+}

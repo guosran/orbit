@@ -69,5 +69,58 @@ llvm::json::Value
 serializeHeterogeneousMapping(const HeterogeneousMappingPlan &);
 llvm::json::Value
 serializeHeterogeneousRegionProjection(const HeterogeneousRegionProjection &);
+
+// Generalized N-domain heterogeneous tree mapping (e.g. PS ARM + PL Fabric +
+// AIE-ML Array) supporting arbitrary StaticConfig resource domains, streaming
+// vs. materialized edges, active transforming links, spatial-static fabric
+// budgets, and region submission chaining.
+struct HeterogeneousDomainTaskSpec {
+  std::string id;
+  std::string domain;   // any declared StaticConfig::domains id
+  std::string resource; // compute resource owned inside domain
+  std::string memory;   // accessible execution memory
+  double computeMs = 0.0;
+  std::map<std::string, int64_t> staticResourceDemands;
+};
+
+struct HeterogeneousDomainEdgeSpec {
+  size_t producerTask = 0;
+  size_t consumerTask = 0;
+  std::string linkId; // optional explicit link; empty uses findMemoryPath
+  int64_t payloadBytes = 0;
+  int64_t dims = 1;
+  int64_t maxStrideBytes = 0;
+  int64_t streamTiles = 1;
+};
+
+struct HeterogeneousDomainMappingChoice {
+  std::vector<HeterogeneousDomainTaskSpec> tasks;
+  std::vector<HeterogeneousDomainEdgeSpec> edges;
+  // Additional region boundaries before these task indices; domain changes
+  // automatically create a boundary unless chained via a streaming link inside
+  // a common ancestor device domain (chainStreamingRegions = true).
+  std::vector<size_t> cuts;
+  bool chainStreamingRegions = true;
+  // Per-region host launch/sync overhead (e.g. XRT submit/wait) charged once
+  // per distinct non-host execution region. Empty resolves from target domain
+  // with kind == "host".
+  std::string hostDomain;
+  double submissionLatencyMs = 0.0;
+};
+
+struct HeterogeneousDomainMappingResult {
+  std::vector<HeterogeneousExecutionSlice> slices;
+  std::vector<double> taskStartMs, taskEndMs;
+  std::map<std::string, int64_t> usedSpatialResources;
+  int64_t submissionCount = 0;
+  double computeMs = 0.0;
+  double transferMs = 0.0;
+  double submissionMs = 0.0;
+  double makespanMs = 0.0;
+};
+
+bool evaluateHeterogeneousDomainMapping(
+    const StaticConfig &target, const HeterogeneousDomainMappingChoice &choice,
+    HeterogeneousDomainMappingResult &result, std::string &error);
 } // namespace orbit::taskflow
 #endif

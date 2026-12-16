@@ -549,3 +549,10 @@ add_custom_target(check-taskflow-expression-search
     $<TARGET_FILE:taskflow-opt> $<TARGET_FILE:data-reuse-search-test>
   DEPENDS taskflow-linear-layout-test taskflow-source-matrix-axes-test
     source-search-compound-test taskflow-data-organization-test data-reuse-search-test taskflow-opt)
+
+add_executable(taskflow-heterogeneous-tree-pl-aie-test EXCLUDE_FROM_ALL
+  ${PROJECT_SOURCE_DIR}/test/TaskflowGeneric/heterogeneous-tree-pl-aie.cpp)
+target_link_libraries(taskflow-heterogeneous-tree-pl-aie-test PRIVATE MLIRTaskflowStructured)
+add_custom_target(check-taskflow-heterogeneous-mapping
+  COMMAND $<TARGET_FILE:taskflow-heterogeneous-tree-pl-aie-test>
+  DEPENDS taskflow-heterogeneous-tree-pl-aie-test)
