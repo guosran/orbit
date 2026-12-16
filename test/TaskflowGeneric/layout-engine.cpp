@@ -75,10 +75,10 @@ int main() {
 
     // Non-coalescable outer stride stays separate while inner merges.
     AccessPatternWalk w2{0, {4, 2, 8}, {1000, 8, 1}};
-    auto f2 = foldAffineWalk(w2);
-    CHECK(f2.sizes == (std::vector<uint64_t>{4, 16}));
-    CHECK(f2.strides == (std::vector<uint64_t>{1000, 1}));
-    CHECK(enumerateWalk(w2) == enumerateWalk(f2));
+    auto foldedWalk = foldAffineWalk(w2);
+    CHECK(foldedWalk.sizes == (std::vector<uint64_t>{4, 16}));
+    CHECK(foldedWalk.strides == (std::vector<uint64_t>{1000, 1}));
+    CHECK(enumerateWalk(w2) == enumerateWalk(foldedWalk));
   }
 
   // 3. Exact Qwen2.5-3B down_proj hardware BD failure detection vs packed recovery.
@@ -312,6 +312,23 @@ int main() {
       CHECK(r64.candidates[r64.bestCandidateIndex]
                 .persistentBreakevenInvocations.has_value());
     }
+  }
+
+  // 9. Reject invalid target JSON and a word walk that exceeds the dimension limit.
+  {
+    TargetLayoutSpec loaded;
+    std::string loadError;
+    CHECK(!TargetLayoutSpec::fromJsonFile(
+        "/tmp/orbit-layout-engine-does-not-exist.json", loaded, loadError));
+
+    auto target = TargetLayoutSpec::npu1();
+    target.shimBd.maxTotalDims = 4;
+    AccessPatternWalk stridedMultiWord{0, {2, 2, 2, 2}, {32, 16, 8, 2}};
+    auto result = checkDmaWalkHardware(stridedMultiWord, 8,
+                                       DmaTileKind::ShimNOC, target);
+    CHECK(!result.legal);
+    CHECK(result.failureReason.find("exceeding hardware limit 4") !=
+          std::string::npos);
   }
 
   std::cout << "layout-engine checks: " << checks << "\n";

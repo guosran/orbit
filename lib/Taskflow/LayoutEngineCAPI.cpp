@@ -86,47 +86,71 @@ void *orbit_layout_compile_transform(size_t rank, const uint64_t *logicalShape,
                                      const uint32_t *axisOrder,
                                      size_t elementBytes, int direction,
                                      char *errBuf, size_t errBufLen) {
-  std::string err;
-  PhysicalLayout targetLayout, rmLayout;
-  if (!buildFactoredLayout(rank, logicalShape, factorCountsPerDim, flatFactors,
-                           totalAxes, axisOrder, targetLayout, err)) {
-    copyError(err, errBuf, errBufLen);
+  try {
+    if (direction != 0 && direction != 1) {
+      copyError("invalid direction (expected 0=pack or 1=unpack)", errBuf,
+                errBufLen);
+      return nullptr;
+    }
+    std::string err;
+    PhysicalLayout targetLayout, rmLayout;
+    if (!buildFactoredLayout(rank, logicalShape, factorCountsPerDim, flatFactors,
+                             totalAxes, axisOrder, targetLayout, err)) {
+      copyError(err, errBuf, errBufLen);
+      return nullptr;
+    }
+    if (!PhysicalLayout::rowMajor(targetLayout.logicalShape(), rmLayout, err)) {
+      copyError(err, errBuf, errBufLen);
+      return nullptr;
+    }
+    auto handle = std::make_unique<CompiledLayoutTransform>();
+    const PhysicalLayout &src = (direction == 0) ? rmLayout : targetLayout;
+    const PhysicalLayout &dst = (direction == 0) ? targetLayout : rmLayout;
+    if (!CompiledLayoutTransform::compile(src, dst, elementBytes, *handle, err)) {
+      copyError(err, errBuf, errBufLen);
+      return nullptr;
+    }
+    return handle.release();
+  } catch (const std::exception &ex) {
+    copyError(ex.what(), errBuf, errBufLen);
+    return nullptr;
+  } catch (...) {
+    copyError("unknown exception in orbit_layout_compile_transform", errBuf,
+              errBufLen);
     return nullptr;
   }
-  if (!PhysicalLayout::rowMajor(targetLayout.logicalShape(), rmLayout, err)) {
-    copyError(err, errBuf, errBufLen);
-    return nullptr;
-  }
-  auto handle = std::make_unique<CompiledLayoutTransform>();
-  const PhysicalLayout &src = (direction == 0) ? rmLayout : targetLayout;
-  const PhysicalLayout &dst = (direction == 0) ? targetLayout : rmLayout;
-  if (!CompiledLayoutTransform::compile(src, dst, elementBytes, *handle, err)) {
-    copyError(err, errBuf, errBufLen);
-    return nullptr;
-  }
-  return handle.release();
 }
 
 int orbit_layout_exec_transform(const void *handle, const void *src,
                                 size_t srcBytes, void *dst, size_t dstBytes,
                                 unsigned numThreads, char *errBuf,
                                 size_t errBufLen) {
-  if (!handle) {
-    copyError("null transform handle", errBuf, errBufLen);
+  try {
+    if (!handle) {
+      copyError("null transform handle", errBuf, errBufLen);
+      return -1;
+    }
+    const auto *plan = static_cast<const CompiledLayoutTransform *>(handle);
+    std::string err;
+    if (!plan->execute(src, srcBytes, dst, dstBytes, err, numThreads)) {
+      copyError(err, errBuf, errBufLen);
+      return -1;
+    }
+    return 0;
+  } catch (const std::exception &ex) {
+    copyError(ex.what(), errBuf, errBufLen);
+    return -1;
+  } catch (...) {
+    copyError("unknown exception in orbit_layout_exec_transform", errBuf,
+              errBufLen);
     return -1;
   }
-  const auto *plan = static_cast<const CompiledLayoutTransform *>(handle);
-  std::string err;
-  if (!plan->execute(src, srcBytes, dst, dstBytes, err, numThreads)) {
-    copyError(err, errBuf, errBufLen);
-    return -1;
-  }
-  return 0;
 }
 
 size_t orbit_layout_transform_inner_bytes(const void *handle) {
-  if (!handle)
+  if (!handle) {
     return 0;
+  }
   return static_cast<const CompiledLayoutTransform *>(handle)
       ->innerContiguousBytes();
 }
@@ -145,38 +169,57 @@ int orbit_layout_check_dma_bd(const char *targetName, int tileKind,
                               uint64_t *outContiguousRuns,
                               uint64_t *outEffectiveBurstBytes, char *errBuf,
                               size_t errBufLen) {
-  TargetLayoutSpec target;
-  if (!selectTarget(targetName, target)) {
-    copyError("unknown target (expected vek280, npu1, or npu2)", errBuf,
+  try {
+    TargetLayoutSpec target;
+    if (!selectTarget(targetName, target)) {
+      copyError("unknown target (expected target JSON path or vek280/npu1/npu2)",
+                errBuf, errBufLen);
+      return -2;
+    }
+    if (!sizes || !strides || walkRank == 0) {
+      copyError("invalid walk sizes/strides", errBuf, errBufLen);
+      return -2;
+    }
+    if (tileKind < 0 || tileKind > 2) {
+      copyError("invalid tileKind (expected 0=ShimNOC, 1=MemTile, 2=CoreTile)",
+                errBuf, errBufLen);
+      return -2;
+    }
+    DmaTileKind tile = DmaTileKind::ShimNOC;
+    if (tileKind == 1) {
+      tile = DmaTileKind::MemTile;
+    } else if (tileKind == 2) {
+      tile = DmaTileKind::CoreTile;
+    }
+
+    AccessPatternWalk walk;
+    walk.offset = offset;
+    walk.sizes.assign(sizes, sizes + walkRank);
+    walk.strides.assign(strides, strides + walkRank);
+
+    DmaBdCheckResult result = checkDmaWalkHardware(walk, elementBytes, tile, target);
+    if (outRequiredBds) {
+      *outRequiredBds = result.requiredBds;
+    }
+    if (outContiguousRuns) {
+      *outContiguousRuns = result.contiguousRuns;
+    }
+    if (outEffectiveBurstBytes) {
+      *outEffectiveBurstBytes = result.effectiveBurstBytes;
+    }
+    copyError(result.failureReason, errBuf, errBufLen);
+    if (result.fitsSingleBd) {
+      return 1;
+    }
+    return result.legal ? 0 : -1;
+  } catch (const std::exception &ex) {
+    copyError(ex.what(), errBuf, errBufLen);
+    return -2;
+  } catch (...) {
+    copyError("unknown exception in orbit_layout_check_dma_bd", errBuf,
               errBufLen);
     return -2;
   }
-  if (!sizes || !strides || walkRank == 0) {
-    copyError("invalid walk sizes/strides", errBuf, errBufLen);
-    return -2;
-  }
-  DmaTileKind tk = DmaTileKind::ShimNOC;
-  if (tileKind == 1)
-    tk = DmaTileKind::MemTile;
-  else if (tileKind == 2)
-    tk = DmaTileKind::CoreTile;
-
-  AccessPatternWalk walk;
-  walk.offset = offset;
-  walk.sizes.assign(sizes, sizes + walkRank);
-  walk.strides.assign(strides, strides + walkRank);
-
-  DmaBdCheckResult r = checkDmaWalkHardware(walk, elementBytes, tk, target);
-  if (outRequiredBds)
-    *outRequiredBds = r.requiredBds;
-  if (outContiguousRuns)
-    *outContiguousRuns = r.contiguousRuns;
-  if (outEffectiveBurstBytes)
-    *outEffectiveBurstBytes = r.effectiveBurstBytes;
-  copyError(r.failureReason, errBuf, errBufLen);
-  if (r.fitsSingleBd)
-    return 1;
-  return r.legal ? 0 : -1;
 }
 
 } // extern "C"

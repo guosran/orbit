@@ -29,7 +29,9 @@ bool fail(std::string &error, const std::string &message) {
 
 bool safeMulU64(uint64_t a, uint64_t b, uint64_t &out) {
   if (b != 0 && a > kMaxU64 / b)
+  {
     return false;
+  }
   out = a * b;
   return true;
 }
@@ -82,17 +84,23 @@ bool integerLayoutToF2Bases(const PhysicalLayout &layout,
   bases.clear();
   totalBits = 0;
   if (!layout.valid() || layout.isLinearLayout())
+  {
     return false;
+  }
   const auto &shape = layout.logicalShape();
   std::vector<size_t> dimBitOffset(shape.size(), 0);
   size_t bitCursor = 0;
   for (size_t d = shape.size(); d-- > 0;) {
     if (!isPowerOfTwo(shape[d]))
+    {
       return false;
+    }
     dimBitOffset[d] = bitCursor;
     bitCursor += log2Exact(shape[d]);
     if (bitCursor > 63)
+    {
       return false;
+    }
   }
   totalBits = bitCursor;
   bases.assign(totalBits, 0);
@@ -106,7 +114,9 @@ bool integerLayoutToF2Bases(const PhysicalLayout &layout,
     uint64_t divisor = shape[d];
     for (uint64_t f : dimFactors[d]) {
       if (!isPowerOfTwo(f))
+      {
         return false;
+      }
       divisor /= f;
       axisDim.push_back(d);
       axisLogicalShift.push_back(dimBitOffset[d] + log2Exact(divisor));
@@ -152,7 +162,9 @@ std::vector<AxisSpan> canonicalAxisSpans(const PhysicalLayout &layout) {
   std::vector<AxisSpan> spans;
   for (size_t ax : layout.physicalAxisOrder()) {
     if (axisExtent[ax] == 1)
+    {
       continue;
+    }
     AxisSpan cur{axisDim[ax], axisRadix[ax], axisExtent[ax]};
     if (!spans.empty() && spans.back().dim == cur.dim &&
         spans.back().radix == cur.radix * cur.extent) {
@@ -168,10 +180,14 @@ std::vector<AxisSpan> canonicalAxisSpans(const PhysicalLayout &layout) {
 // Check whether two byte ranges [a, a+len) and [b, b+len) overlap.
 bool byteRangesOverlap(const void *a, const void *b, size_t len) {
   if (len == 0)
+  {
     return false;
-  auto pa = reinterpret_cast<uintptr_t>(a);
-  auto pb = reinterpret_cast<uintptr_t>(b);
-  return (pa < pb) ? (pb - pa < len) : (pa - pb < len);
+  }
+  auto sourceAddress = reinterpret_cast<uintptr_t>(a);
+  auto destinationAddress = reinterpret_cast<uintptr_t>(b);
+  return (sourceAddress < destinationAddress)
+             ? (destinationAddress - sourceAddress < len)
+             : (sourceAddress - destinationAddress < len);
 }
 
 std::string escapeJson(const std::string &s) {
@@ -342,17 +358,24 @@ bool TargetLayoutSpec::fromJsonFile(const std::string &path,
     std::string pat = "\"" + key + "\"";
     size_t pos = text.find(pat);
     if (pos == std::string::npos)
+    {
       return false;
+    }
     pos = text.find(':', pos + pat.size());
     if (pos == std::string::npos)
+    {
       return false;
+    }
     ++pos;
-    while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\n'))
+    while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\n')) {
       ++pos;
+    }
     char *endPtr = nullptr;
     double parsed = std::strtod(text.c_str() + pos, &endPtr);
     if (endPtr == text.c_str() + pos)
+    {
       return false;
+    }
     val = parsed;
     return true;
   };
@@ -360,16 +383,24 @@ bool TargetLayoutSpec::fromJsonFile(const std::string &path,
     std::string pat = "\"" + key + "\"";
     size_t pos = text.find(pat);
     if (pos == std::string::npos)
+    {
       return false;
+    }
     pos = text.find(':', pos + pat.size());
     if (pos == std::string::npos)
+    {
       return false;
+    }
     size_t q1 = text.find('"', pos + 1);
     if (q1 == std::string::npos)
+    {
       return false;
+    }
     size_t q2 = text.find('"', q1 + 1);
     if (q2 == std::string::npos)
+    {
       return false;
+    }
     val = text.substr(q1 + 1, q2 - q1 - 1);
     return true;
   };
@@ -377,9 +408,11 @@ bool TargetLayoutSpec::fromJsonFile(const std::string &path,
   out = TargetLayoutSpec::npu1();
   std::string name;
   if (findStr("name", name) && !name.empty())
+  {
     out.name = name;
-  else
+  } else {
     out.name = path;
+  }
 
   double cols = 0, rows = 0;
   if (!findNum("array_cols", cols) || cols <= 0 ||
